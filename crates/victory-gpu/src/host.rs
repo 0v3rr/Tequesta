@@ -20,6 +20,27 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+static SHADER_COMPILATIONS_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn shader_compilations_active() -> u32 {
+    SHADER_COMPILATIONS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct ShaderCompilation;
+
+impl ShaderCompilation {
+    fn begin() -> Self {
+        SHADER_COMPILATIONS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ShaderCompilation {
+    fn drop(&mut self) {
+        SHADER_COMPILATIONS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -1691,6 +1712,7 @@ pub(crate) fn compile(
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<Vec<u8>> {
+    let _compiling = ShaderCompilation::begin();
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;

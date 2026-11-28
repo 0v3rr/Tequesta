@@ -98,7 +98,7 @@ fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
 }
 
 /// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 3], pitch: usize) -> Vec<u8> {
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];

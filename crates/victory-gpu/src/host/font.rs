@@ -64,15 +64,16 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
-/// The bytes of a black and a white pixel of a swap chain's format.
-pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+/// The bytes of a black, white and coral pixel of a swap chain's format.
+pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 3]> {
     Some(match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
-        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
-        // Halves of 0 and 1.
+        DXGI_FORMAT_R8G8B8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4], &[0xFF, 0x70, 0x50, 0xFF]],
+        DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4], &[0x50, 0x70, 0xFF, 0xFF]],
+        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4], &[0xFF; 4]],
         DXGI_FORMAT_R16G16B16A16_FLOAT => [
             &[0, 0, 0, 0, 0, 0, 0, 0x3C],
             &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
+            &[0, 0x3C, 0xCD, 0x34, 0x66, 0x32, 0, 0x3C],
         ],
         _ => return None,
     })

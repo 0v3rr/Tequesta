@@ -1420,7 +1420,8 @@ mod host {
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !active || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            let native_mouse = std::env::var_os("VICTORY_KBM_NATIVE").is_none_or(|v| v != "0");
+            if !active || !native_mouse || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 self.mouse_look = MouseLook::default();
                 self.mouse_last_poll = None;
                 return PadState::default();
@@ -1469,7 +1470,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            let f2 = focused() && unsafe { GetAsyncKeyState(0x71) } < 0;
+            let capture_toggle = std::env::var_os("VICTORY_MOUSE_CAPTURE").is_none_or(|v| v != "0");
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let f2 = capture_toggle && !menu_open && focused() && unsafe { GetAsyncKeyState(0x71) } < 0;
             if f2 && !self.f2_down {
                 crate::modules::lifecycle::toggle_mouse_capture();
             }

@@ -50,6 +50,12 @@ const ABOUT_PRELOAD: [&str; 3] = [
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
     "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
 ];
+const PRESET: &str = "VICTORY_MENU_PRESET";
+const ABOUT_PRESET: [&str; 3] = [
+    "MAX FPS FAVOURS SPEED, BALANCED RTX MIXES SPEED AND QUALITY,",
+    "QUALITY FAVOURS IMAGE DETAIL. PRESETS CHANGE RELATED OPTIONS.",
+    "CHANGES ARE SAVED TO THE SHARED VICTORY SETTINGS FILE.",
+];
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
 /// of them while they are picked.
 const EXPORT: usize = 4;
@@ -86,6 +92,29 @@ fn shown_name(name: &str) -> String {
         .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
         .take(IMPORT_NAME)
         .collect()
+}
+
+fn compile_line() -> Option<String> {
+    let shaders = super::shader_compilations_active();
+    let pipelines = crate::pipeline::making();
+    (shaders != 0 || pipelines != 0)
+        .then(|| format!("SHADERS {shaders}  |  PIPELINES {pipelines}"))
+}
+
+enum DisplayRow {
+    Section(&'static str),
+    Item(usize),
+}
+
+fn section(item: &Item) -> &'static str {
+    match item.var {
+        PRESET | DLSS | "VICTORY_DLSS_PRESET" | FRAMEGEN | "VICTORY_MENU_FG_TYPE" | MFG
+        | CONSOLE | X_RES | S_RES => "UPSCALING & FG",
+        "VICTORY_KBM_NATIVE" | "VICTORY_MOUSE_SENS" | "VICTORY_MOUSE_CAPTURE"
+        | "VICTORY_FPS_LINE" | "VICTORY_PANEL" | "VICTORY_FULLSCREEN" | "VICTORY_MNK"
+        | BINDS | "VICTORY_IME_ENGLISH" => "CONTROLS & HUD",
+        _ => "GRAPHICS",
+    }
 }
 
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
@@ -128,7 +157,7 @@ const ABOUT_S_RES: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "TEQUESTA | GTA VI";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -148,36 +177,24 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
-    // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
-    // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
-    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
-    // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
-    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
-    // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
-    // The layer's switches.
+    Item { var: PRESET, label: "PERFORMANCE PRESET", values: &[("max-fps", "MAX FPS"), ("balanced-rtx", "BALANCED RTX"), ("quality", "QUALITY")], live: false },
+    // Upscaling and frame generation; these choices are consumed by the launcher at the next start.
+    Item { var: "VICTORY_MENU_DLSS", label: "DLSS MODE", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
+    Item { var: X_RES, label: "SERIES X RESOLUTION", values: &[("1440", "1440P"), ("1080to1440", "1080P TO 1440P"), ("4k", "4K")], live: false },
+    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    // Graphics and rendering.
+    Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
-    // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
-    // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
-    Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
@@ -197,6 +214,16 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // Controls and HUD.
+    Item { var: "VICTORY_KBM_NATIVE", label: "NATIVE KEYBOARD & MOUSE", values: &[("1", "ON (AZERTY / SCANCODES)"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_MOUSE_SENS", label: "MOUSE SENSITIVITY", values: &[("0.25", "0.25X"), ("0.5", "0.50X"), ("1", "1.00X"), ("2", "2.00X"), ("4", "4.00X"), ("8", "8.00X")], live: true },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "F2 MOUSE CAPTURE TOGGLE", values: &[("1", "ENABLED"), ("0", "DISABLED")], live: true },
+    Item { var: "VICTORY_FPS_LINE", label: "FPS LINE", values: &[("1", "ON"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_PANEL", label: "PERFORMANCE HUD (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_FULLSCREEN", label: "DISPLAY MODE", values: &[("", "WINDOWED"), ("1", "BORDERLESS FULLSCREEN")], live: false },
+    Item { var: "VICTORY_MNK", label: "CUSTOM KEY BINDINGS", values: UNSET_ON, live: false },
+    Item { var: BINDS, label: "EDIT KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD LAYOUT", values: UNSET_ON, live: false },
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 7] = [
@@ -408,14 +435,17 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[String], scale: u32, colours: [&[u8]; 3], pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let accent = lines.get((y / CELL.1) as usize).is_some_and(|line| {
+                line.starts_with("TEQUESTA") || line.starts_with("---") || line.starts_with('>') || line.starts_with("SHADERS")
+            });
+            let colour = colours[if lit(lines, x, y) { if accent { 2 } else { 1 } } else { 0 }];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -512,7 +542,15 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let values: Vec<String> = ITEMS.iter().map(|item| {
+            let value = get(item.var);
+            if !value.is_empty() { return value; }
+            match item.var {
+                PRESET => "balanced-rtx".to_owned(),
+                "VICTORY_KBM_NATIVE" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MOUSE_SENS" => "1".to_owned(),
+                _ => value,
+            }
+        }).collect();
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
@@ -536,6 +574,20 @@ impl Menu {
         (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
     }
 
+    fn display_rows(&self) -> Vec<DisplayRow> {
+        let mut out = Vec::new();
+        let mut previous = "";
+        for row in self.rows() {
+            let current = ITEMS.get(row).map_or("MENU ACTIONS", section);
+            if current != previous {
+                out.push(DisplayRow::Section(current));
+                previous = current;
+            }
+            out.push(DisplayRow::Item(row));
+        }
+        out
+    }
+
     /// The row shown `step` (+1 / -1) from the one picked, round the ends.
     fn step(&self, step: isize) -> usize {
         let rows = self.rows();
@@ -553,24 +605,28 @@ impl Menu {
         if let Some(b) = &self.binds {
             return self.bind_lines(b);
         }
-        let rows = self.rows();
-        let total = rows.len();
-        let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
-        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let rows = self.display_rows();
+        let at = rows.iter().position(|row| matches!(row, DisplayRow::Item(i) if *i == self.at)).unwrap_or(0);
+        let first = at.saturating_sub(ROWS / 2).min(rows.len().saturating_sub(ROWS));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            "TEQUESTA | GTA VI             F1 OR ESC CLOSES".to_owned(),
+            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER SELECTS".to_owned(),
             String::new(),
         ];
-        for &row in &rows[first..(first + ROWS).min(total)] {
-            let cursor = if row == self.at { '>' } else { ' ' };
-            let line = if let Some(item) = ITEMS.get(row) {
-                let value = &self.values[row];
+        for row in &rows[first..(first + ROWS).min(rows.len())] {
+            let line = match row {
+                DisplayRow::Section(name) => format!("--- {name} ---"),
+                DisplayRow::Item(row) => {
+                let cursor = if *row == self.at { '>' } else { ' ' };
+                if let Some(item) = ITEMS.get(*row) {
+                let value = &self.values[*row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+                let mark = if *value != self.started[*row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", ACTIONS[*row - ITEMS.len()])
+            }
+                }
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
         }
@@ -578,7 +634,9 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD {
+        let about = if ITEMS.get(self.at).is_some_and(|i| i.var == PRESET) {
+            ABOUT_PRESET
+        } else if self.at == ITEMS.len() + PRELOAD {
             ABOUT_PRELOAD
         } else if self.at == ITEMS.len() + EXPORT {
             ABOUT_EXPORT
@@ -674,6 +732,9 @@ impl Menu {
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
+        if item.var == PRESET {
+            self.apply_preset(&self.values[i].clone());
+        }
         if live(item) {
             self.apply_live(i);
         }
@@ -682,6 +743,32 @@ impl Menu {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
+    }
+
+    fn apply_preset(&mut self, preset: &str) {
+        let choices: &[(&str, &str)] = match preset {
+            "max-fps" => &[
+                (DLSS, "performance"), (FRAMEGEN, "0"), ("VICTORY_MENU_FG_TYPE", "auto"),
+                (CONSOLE, "series-s"), (S_RES, "540"), ("VICTORY_MENU_FPS", "1000"),
+                ("VICTORY_DLSS_PRESET", ""),
+            ],
+            "quality" => &[
+                (DLSS, "quality"), (FRAMEGEN, "0"), ("VICTORY_MENU_FG_TYPE", "auto"),
+                (CONSOLE, "series-x"), (X_RES, "4k"), ("VICTORY_MENU_FPS", "60"),
+                ("VICTORY_DLSS_PRESET", "m"),
+            ],
+            _ => &[
+                (DLSS, "balanced"), (FRAMEGEN, "2"), ("VICTORY_MENU_FG_TYPE", "auto"),
+                (CONSOLE, "series-x"), (X_RES, "1440"), ("VICTORY_MENU_FPS", "120"),
+                ("VICTORY_DLSS_PRESET", "k"),
+            ],
+        };
+        for &(var, value) in choices {
+            if let Some(i) = ITEMS.iter().position(|item| item.var == var) {
+                self.values[i] = value.to_owned();
+            }
+        }
+        self.match_series_s(CONSOLE);
     }
 
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
@@ -1058,9 +1145,11 @@ impl Menu {
         if self.failed {
             return;
         }
-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
+        // Closed: compilation status takes the top centre; the FPS line uses the top left.
         let open = Self::open();
-        let line = if open { None } else { fps_line() };
+        let progress = if open { None } else { compile_line() };
+        let centered = progress.is_some();
+        let line = if open { None } else { progress.or_else(fps_line) };
         if !open && line.is_none() {
             return;
         }
@@ -1090,7 +1179,11 @@ impl Menu {
             None => size(scale),
         };
         let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        let (x, y) = if line.is_some() {
+            (if centered { (width - w) / 2 } else { 0 }, 0)
+        } else {
+            ((width - w) / 2, (height - h) / 2)
+        };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
