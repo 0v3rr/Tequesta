@@ -9,7 +9,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -100,6 +100,65 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 /// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
 const BACKDROP_PROP: PCWSTR = w!("victory.backdrop");
+const WM_TOGGLE_MOUSE_CAPTURE: u32 = wm::WM_APP + 0x3A;
+static MOUSE_CAPTURE_TOGGLED: AtomicBool = AtomicBool::new(true);
+static RAW_MOUSE_REGISTERED: AtomicBool = AtomicBool::new(false);
+static RAW_MOUSE_DX: AtomicI64 = AtomicI64::new(0);
+static RAW_MOUSE_DY: AtomicI64 = AtomicI64::new(0);
+
+#[repr(C)]
+struct RawInputDevice {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    target: HWND,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
+    fn GetRawInputData(input: isize, command: u32, data: *mut c_void, size: *mut u32, header_size: u32) -> u32;
+}
+
+fn mouse_capture_enabled() -> bool {
+    std::env::var_os("VICTORY_MOUSE_CAPTURE").is_none_or(|v| v != "0")
+        && MOUSE_CAPTURE_TOGGLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn toggle_mouse_capture() {
+    let active = !MOUSE_CAPTURE_TOGGLED.fetch_xor(true, Ordering::Relaxed);
+    let state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.window != 0 {
+        // The window procedure performs cursor clipping and visibility changes on its thread.
+        unsafe { wm::PostMessageW(state.window as HWND, WM_TOGGLE_MOUSE_CAPTURE, active as usize, 0); }
+    }
+}
+
+fn register_raw_mouse(hwnd: HWND) {
+    let device = RawInputDevice { usage_page: 1, usage: 2, flags: 0x0000_0100, target: hwnd };
+    // SAFETY: the initialized descriptor is valid for this synchronous registration call.
+    if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RawInputDevice>() as u32) } != 0 {
+        RAW_MOUSE_REGISTERED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_raw_mouse(hwnd: HWND, lparam: LPARAM) {
+    let mut buffer = [0u8; 64];
+    let mut size = buffer.len() as u32;
+    // SAFETY: `lparam` is the HRAWINPUT supplied with WM_INPUT and the buffer has sufficient space.
+    let read = unsafe { GetRawInputData(lparam, 0x1000_0003, buffer.as_mut_ptr().cast(), &mut size, 24) };
+    if read < 48 || read == u32::MAX || u32::from_ne_bytes(buffer[..4].try_into().unwrap()) != 0 {
+        return;
+    }
+    let flags = u16::from_ne_bytes(buffer[24..26].try_into().unwrap());
+    if flags & 1 != 0 { return; }
+    let dx = i32::from_ne_bytes(buffer[36..40].try_into().unwrap());
+    let dy = i32::from_ne_bytes(buffer[40..44].try_into().unwrap());
+    if mouse_capture_enabled() && unsafe { wm::GetForegroundWindow() } == hwnd {
+        RAW_MOUSE_DX.fetch_add(i64::from(dx), Ordering::Relaxed);
+        RAW_MOUSE_DY.fetch_add(i64::from(dy), Ordering::Relaxed);
+    }
+}
 
 /// Fullscreen, the English keyboard and the mouse capture are asked for
 /// (`=1`, or the F1 menu): left unset, the window and input stay as before.
@@ -289,12 +348,11 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active && mouse_capture_enabled() && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -322,7 +380,12 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    if !mouse_capture_enabled() { return None; }
+    if RAW_MOUSE_REGISTERED.load(Ordering::Relaxed) {
+        let state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.window == 0 || unsafe { wm::GetForegroundWindow() as usize } != state.window { return None; }
+        return Some((RAW_MOUSE_DX.swap(0, Ordering::Relaxed), RAW_MOUSE_DY.swap(0, Ordering::Relaxed)));
+    }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -501,6 +564,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if wm::GetParent(hwnd).is_null() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
+            register_raw_mouse(hwnd);
             capture_mouse(hwnd, true);
         }
     }
@@ -512,6 +576,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_INPUT {
+        read_raw_mouse(hwnd, lparam);
+    }
+    if message == WM_TOGGLE_MOUSE_CAPTURE {
+        capture_mouse(hwnd, wparam != 0);
+        return 0;
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && super::gameinput::mnk::enabled()

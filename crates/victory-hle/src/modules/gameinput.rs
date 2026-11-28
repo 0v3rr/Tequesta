@@ -105,6 +105,13 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+const GTA_BUTTONS: [(u8, u32); 17] = [
+    (0x1B, MENU), (b'P', MENU), (b'V', VIEW), (0xA0, A), (0xA1, A),
+    (0x0D, A), (0x20, X), (b'X', X), (b'R', B), (0x08, B), (b'F', Y),
+    (0x09, LEFT_SHOULDER), (0xA2, LEFT_STICK), (0xA3, LEFT_STICK),
+    (b'C', RIGHT_STICK), (0x14, RIGHT_STICK), (b'H', RIGHT_STICK),
+];
+
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
 /// and the letter a US layout prints there.
 const LETTER_POSITIONS: [(u32, u8); 16] = [
@@ -204,6 +211,7 @@ fn apply_mouse_sample(
 /// Host input, or a fake in tests.
 trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState> { None }
+    fn mouse_pad(&mut self, _active: bool) -> PadState { PadState::default() }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
@@ -217,24 +225,44 @@ fn fallback(keys: &[KeyState]) -> PadState {
     if let Some(state) = mnk::sample() {
         return state;
     }
-    let on = |vk: u8| {
-        if keys.iter().any(|k| pad_key(k) == vk) {
-            1.0
-        } else {
-            0.0
-        }
+    let on = |vk: u8| keys.iter().any(|key| key.virtual_key == vk);
+    let on_scan = |scan: u32, vk: u8| {
+        keys.iter().any(|key| key.scan_code == scan || (key.scan_code >= 0x100 && key.virtual_key == vk))
     };
+    let buttons = GTA_BUTTONS.iter().filter(|(vk, _)| on(*vk))
+        .fold(0, |all, (_, bit)| all | bit);
+    let cover = on_scan(0x10, b'Q');
     PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        buttons: buttons | if cover { RIGHT_SHOULDER } else { 0 },
+        left_x: (on_scan(0x20, b'D') as u8 as f32) - (on_scan(0x1E, b'A') as u8 as f32),
+        left_y: (on_scan(0x11, b'W') as u8 as f32) - (on_scan(0x1F, b'S') as u8 as f32),
+        right_x: (on(b'L') as u8 as f32) - (on(b'J') as u8 as f32),
+        right_y: (on(b'I') as u8 as f32) - (on(b'K') as u8 as f32),
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+struct MouseLook { x: f32, y: f32 }
+
+impl MouseLook {
+    fn step(&mut self, dx: i64, dy: i64, elapsed: Duration) -> (f32, f32) {
+        let dt = elapsed.as_secs_f32().clamp(0.001, 0.25);
+        let sensitivity = std::env::var("VICTORY_MOUSE_SENS").ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0).unwrap_or(1.0);
+        let invert_y = std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|value| value == "1");
+        let gain = sensitivity / (950.0 * dt);
+        let mut target_x = dx as f32 * gain;
+        let mut target_y = (dy as f32) * gain * if invert_y { 1.0 } else { -1.0 };
+        let magnitude = target_x.hypot(target_y);
+        if magnitude > 1.0 { target_x /= magnitude; target_y /= magnitude; }
+        let alpha = 1.0 - (-dt / 0.04).exp();
+        self.x += (target_x - self.x) * alpha;
+        self.y += (target_y - self.y) * alpha;
+        if dx == 0 && self.x.abs() < 0.008 { self.x = 0.0; }
+        if dy == 0 && self.y.abs() < 0.008 { self.y = 0.0; }
+        (self.x.clamp(-1.0, 1.0), self.y.clamp(-1.0, 1.0))
     }
 }
 
@@ -534,12 +562,15 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, mouse_pad) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let keys = source.keys();
+            let mouse = source.mouse();
+            let mouse_pad = source.mouse_pad(self.one_pad || pads.iter().all(Option::is_none));
+            (pads, keys, mouse, mouse_pad)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse, mouse_pad);
         self.deliver(events);
     }
 
@@ -586,12 +617,13 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        mouse_pad: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), mouse_pad), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -600,7 +632,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), mouse_pad)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1327,6 +1359,10 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         shim_slots: [bool; PADS],
         mouse: MouseState,
+        mouse_look: MouseLook,
+        mouse_last_poll: Option<Instant>,
+        last_mouse_delta: Option<(i64, i64)>,
+        f2_down: bool,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1385,6 +1421,7 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
+            self.last_mouse_delta = Some(delta);
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {
                 0
@@ -1394,6 +1431,27 @@ mod host {
                     .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
             };
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
+        }
+        fn mouse_pad(&mut self, active: bool) -> PadState {
+            if !active || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                self.mouse_look = MouseLook::default();
+                self.mouse_last_poll = None;
+                return PadState::default();
+            }
+            let now = Instant::now();
+            let elapsed = self.mouse_last_poll.replace(now)
+                .map_or(POLL, |previous| now.saturating_duration_since(previous));
+            let (dx, dy) = self.last_mouse_delta.take().unwrap_or_default();
+            let (right_x, right_y) = self.mouse_look.step(dx, dy, elapsed);
+            let down = |key| unsafe { GetAsyncKeyState(key) } < 0;
+            PadState {
+                right_x,
+                right_y,
+                left_trigger: f32::from(down(0x01) as u8),
+                right_trigger: f32::from(down(0x02) as u8),
+                buttons: if down(0x04) { RIGHT_STICK } else { 0 },
+                ..Default::default()
+            }
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
@@ -1424,6 +1482,11 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            let f2 = focused() && unsafe { GetAsyncKeyState(0x71) } < 0;
+            if f2 && !self.f2_down {
+                crate::modules::lifecycle::toggle_mouse_capture();
+            }
+            self.f2_down = f2;
             // The F1 settings menu takes the keyboard while it is shown.
             if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
@@ -1433,11 +1496,13 @@ mod host {
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                let mut held: Vec<u8> = (0x08..=0xFE_u8)
+                    .filter(|vk| !(0x10..=0x12).contains(vk) && *vk != 0x71 && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
+                held.extend((0xA0..=0xA5).filter(|vk| !down.contains(vk)
+                    && unsafe { GetAsyncKeyState(i32::from(*vk)) } < 0));
                 down.extend(held);
             }
             down.into_iter()
@@ -1454,6 +1519,7 @@ mod host {
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
                 })
+                .filter(|key| key.virtual_key != 0x71)
                 .collect()
         }
 
