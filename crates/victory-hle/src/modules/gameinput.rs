@@ -138,19 +138,6 @@ fn letter_position(vk: u8) -> Option<u32> {
     LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map(|&(scan, _)| scan)
 }
 
-/// Which of the stand-in pad's keys `key` is. A letter key counts by where
-/// it is, not by what the layout prints on it: with the virtual key, an
-/// AZERTY keyboard had forward on the key marked W, in the bottom row. Other
-/// keys (Esc, Enter, the arrows) are the same key on every layout. 0: a
-/// letter key in none of the pad's places.
-fn pad_key(key: &KeyState) -> u8 {
-    match LETTER_POSITIONS.iter().find(|(scan, _)| *scan == key.scan_code) {
-        Some(&(_, letter)) => letter,
-        None if key.virtual_key.is_ascii_uppercase() => 0,
-        None => key.virtual_key,
-    }
-}
-
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
