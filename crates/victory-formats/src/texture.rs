@@ -943,6 +943,7 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         Some(DetileParams {
             linear,
+            xor: self.xor.is_some(),
             element_bytes: self.desc.element_bytes,
             width: m.width,
             height: m.height,
@@ -964,6 +965,16 @@ impl Layout {
     /// y and z (block width, height and depth entries; empty for linear).
     pub fn pattern_tables(&self) -> [&[u32]; 3] {
         [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
+    }
+
+    /// The coordinate masks for each address bit of a configured XOR mode.
+    /// Each row is `(x, y, z)` and is consumed by the GPU detiler.
+    pub fn xor_pattern(&self) -> Option<[[u32; 3]; 16]> {
+        self.xor.map(|pattern| {
+            std::array::from_fn(|i| {
+                [u32::from(pattern[i][0]), u32::from(pattern[i][1]), u32::from(pattern[i][2])]
+            })
+        })
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -1194,6 +1205,7 @@ impl Layout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetileParams {
     pub linear: bool,
+    pub xor: bool,
     pub element_bytes: u32,
     /// The subresource in elements.
     pub width: u32,

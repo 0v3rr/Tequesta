@@ -61,7 +61,7 @@ pub(crate) fn on() -> bool {
 }
 
 /// The root constants of one dispatch (see [`SOURCE`]'s cbuffer).
-pub(crate) const CONSTANTS: usize = 22;
+pub(crate) const CONSTANTS: usize = 23;
 
 /// The shader. One thread writes one 32-bit word of a row of the linear
 /// subresource: a word of an element of 4 bytes or more, or the 4 or 2
@@ -69,7 +69,7 @@ pub(crate) const CONSTANTS: usize = 22;
 /// (the tiled bytes, then the mask of held levels, then the pattern
 /// tables); root UAV: the linear buffer.
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=23, b0), SRV(t0), UAV(u0)"
 cbuffer P : register(b0) {
     uint flags;       // bit 0: linear
     uint n;           // element bytes: 1, 2, 4, 8, 16
@@ -93,6 +93,7 @@ cbuffer P : register(b0) {
     uint words;       // 32-bit words a row of the subresource holds
     uint mask_at;     // byte offset of the held levels' mask
     uint mip;
+    uint xor_tables;  // 16 (x, y, z) coordinate-mask rows
 };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer out_buf : register(u0);
@@ -111,6 +112,18 @@ uint element(uint x, uint y, uint z) {
     uint py = src.Load(tables + 4u * (bw + (y % bh)));
     uint pz = src.Load(tables + 4u * (bw + bh + inner));
     uint px = src.Load(tables + 4u * (x % bw));
+    if ((flags & 2u) != 0u) {
+        uint offset = 0u;
+        [unroll]
+        for (uint i = 0u; i < 16u; i++) {
+            if (i < log2) {
+                uint at = xor_tables + 12u * i;
+                uint bits = (x & src.Load(at)) ^ (y & src.Load(at + 4u)) ^ ((first + z) & src.Load(at + 8u));
+                offset |= (countbits(bits) & 1u) << i;
+            }
+        }
+        return base + row + col + offset;
+    }
     return base + row + col + (py | pz) + px;
 }
 
@@ -231,6 +244,7 @@ pub(crate) fn detiler() -> Option<&'static Detiler> {
 pub(crate) struct Raw {
     pub(crate) mask_at: u64,
     pub(crate) tables_at: u64,
+    pub(crate) xor_tables_at: u64,
     pub(crate) bytes: u64,
 }
 
@@ -238,10 +252,13 @@ pub(crate) fn raw_layout(layout: &Layout) -> Raw {
     let mask_at = layout.size.next_multiple_of(16);
     let tables_at = mask_at + 16;
     let words: usize = layout.pattern_tables().iter().map(|t| t.len()).sum();
+    let xor_tables_at = tables_at + 4 * words as u64;
+    let xor_words = if layout.xor_pattern().is_some() { 16 * 3 } else { 0 };
     Raw {
         mask_at,
         tables_at,
-        bytes: tables_at + 4 * words as u64,
+        xor_tables_at: if xor_words > 0 { xor_tables_at } else { 0 },
+        bytes: xor_tables_at + 4 * xor_words,
     }
 }
 
@@ -260,6 +277,14 @@ pub(crate) unsafe fn write_tables(layout: &Layout, raw: &Raw, data: *mut u8) {
             for &v in table {
                 data.add(at).cast::<u32>().write_unaligned(v);
                 at += 4;
+            }
+        }
+        if let Some(pattern) = layout.xor_pattern() {
+            for row in pattern {
+                for value in row {
+                    data.add(at).cast::<u32>().write_unaligned(value);
+                    at += 4;
+                }
             }
         }
     }
@@ -314,7 +339,7 @@ pub(crate) fn jobs(
         let words = bytes.div_ceil(4) as u32;
         out.push(Job {
             constants: [
-                u32::from(p.linear),
+                u32::from(p.linear) | (u32::from(p.xor) << 1),
                 p.element_bytes,
                 p.width,
                 p.height,
@@ -336,6 +361,7 @@ pub(crate) fn jobs(
                 words,
                 mask_at,
                 mip,
+                u32::try_from(raw.xor_tables_at).ok()?,
             ],
             groups: [words.div_ceil(64), p.height, p.depth],
         });
@@ -377,7 +403,7 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    use victory_formats::texture::{Dimension, PipeConfig, Swizzle, Texture, TextureDesc};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -496,7 +522,8 @@ mod tests {
             swizzle: case.swizzle,
         })
         .unwrap();
-        let layout = texture.planes[0].layout.clone();
+        let mut layout = texture.planes[0].layout.clone();
+        layout.configure_xor(PipeConfig::Pipes32Packers8);
         let three_d = case.dimension == Dimension::Tex3d;
         let host_desc = D3D12_RESOURCE_DESC {
             Dimension: if three_d { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
@@ -611,6 +638,9 @@ mod tests {
             t2(129, 65, 8, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S),
             t2(97, 61, 7, DXGI_FORMAT_R8_UNORM, Swizzle::SW_64KB_S),
             t2(77, 33, 7, DXGI_FORMAT_R16_UNORM, Swizzle::SW_4KB_D),
+            t2(256, 256, 9, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S_X),
+            t2(256, 256, 9, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S_T),
+            t2(256, 256, 9, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S_X),
             t2(64, 64, 7, DXGI_FORMAT_R16G16B16A16_FLOAT, Swizzle::SW_64KB_D),
             t2(50, 30, 6, DXGI_FORMAT_R32G32B32A32_FLOAT, Swizzle::SW_256B_S),
             t2(33, 17, 6, DXGI_FORMAT_R8_UNORM, Swizzle::SW_256B_D),

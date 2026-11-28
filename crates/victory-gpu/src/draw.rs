@@ -653,6 +653,13 @@ impl Drop for State {
 }
 
 impl State {
+    /// A recording boundary: list-local batching state cannot be reused by
+    /// the next part or by a later recording of this list.
+    pub(crate) fn finish_list(&mut self, _list: &HostList) {
+        self.batch = None;
+        self.window = None;
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -3661,6 +3668,9 @@ impl State {
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    if baking {
+                        served = false;
+                    }
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));
@@ -3670,7 +3680,9 @@ impl State {
                 rest(0, || host.texture_slot_here(index));
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                    if baking {
+                        served = false;
+                    } else if mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
                         tells.tell(index, write, Told::Later(frame, most));

@@ -1898,7 +1898,7 @@ struct Guards {
     /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
     /// left as they are by [`guard`], which reports them written.
     kernel: Vec<(usize, usize)>,
-    changing: Vec<(usize, usize)>,
+    changing: Vec<(u64, usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
@@ -1911,7 +1911,8 @@ struct Guards {
 
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        self.kernel.iter().any(|&(first, last)| (first..last).contains(&block))
+            || self.changing.iter().any(|&(_, first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2821,8 +2822,9 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     for other in others {
         open(&mut g, other, other + BLOCK);
         if CHANGING.get().0 {
-            CHANGING.set((true, true));
-            g.changing.push((other / BLOCK, other / BLOCK + 1));
+            let (active, _, id) = CHANGING.get();
+            CHANGING.set((active, true, id));
+            g.changing.push((id, other / BLOCK, other / BLOCK + 1));
         }
     }
 }
@@ -2840,30 +2842,73 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+const MAPPING_BUCKETS: usize = 256;
+const MAPPING_SHIFT: usize = 22;
+static MAPPING: [std::sync::RwLock<()>; MAPPING_BUCKETS] = [const { std::sync::RwLock::new(()) }; MAPPING_BUCKETS];
+
+fn mapping_buckets(ranges: &[(usize, usize)]) -> Vec<usize> {
+    if ranges.is_empty() {
+        return (0..MAPPING_BUCKETS).collect();
+    }
+    let mut buckets = Vec::new();
+    for &(address, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let last = address.saturating_add(len - 1);
+        let first_bucket = address >> MAPPING_SHIFT;
+        let last_bucket = last >> MAPPING_SHIFT;
+        if last_bucket.saturating_sub(first_bucket).saturating_add(1) >= MAPPING_BUCKETS {
+            return (0..MAPPING_BUCKETS).collect();
+        }
+        for bucket in first_bucket..=last_bucket {
+            buckets.push(bucket & (MAPPING_BUCKETS - 1));
+        }
+    }
+    buckets.sort_unstable();
+    buckets.dedup();
+    buckets
+}
+
+fn mapping_readers(ranges: &[(usize, usize)]) -> Vec<std::sync::RwLockReadGuard<'static, ()>> {
+    mapping_buckets(ranges)
+        .into_iter()
+        .map(|bucket| MAPPING[bucket].read().unwrap_or_else(|e| e.into_inner()))
+        .collect()
+}
+
+fn mapping_writers(ranges: &[(usize, usize)]) -> Vec<std::sync::RwLockWriteGuard<'static, ()>> {
+    mapping_buckets(ranges)
+        .into_iter()
+        .map(|bucket| MAPPING[bucket].write().unwrap_or_else(|e| e.into_inner()))
+        .collect()
+}
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(#[allow(dead_code)] Vec<std::sync::RwLockWriteGuard<'static, ()>>);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
-        if CHANGING.replace((false, false)).1 {
-            guards().changing.clear();
+        let (_, changed, id) = CHANGING.replace((false, false, 0));
+        if changed {
+            guards().changing.retain(|&(owner, _, _)| owner != id);
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MAPPING_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-/// How often the runtime began or ended a change of what title memory
-/// shows: odd while one is under way.
+/// How often the runtime began or ended a change of what title memory shows.
 static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPING_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NEXT_MAPPING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
     /// [`Guards::changing`].
-    static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static CHANGING: std::cell::Cell<(bool, bool, u64)> = const { std::cell::Cell::new((false, false, 0)) };
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -2894,12 +2939,11 @@ pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> boo
 /// over (or has been going on for 2 ms): pages it took away for its moment
 /// are back. Another may have begun.
 pub(crate) fn change_over() {
-    let now = changes();
-    if now.is_multiple_of(2) {
+    if MAPPING_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return;
     }
     let started = std::time::Instant::now();
-    while changes() == now && started.elapsed().as_millis() < 2 {
+    while MAPPING_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0 && started.elapsed().as_millis() < 2 {
         for _ in 0..50 {
             std::hint::spin_loop();
         }
@@ -2912,7 +2956,7 @@ fn change_done() -> u64 {
     let mut started = None;
     loop {
         let now = changes();
-        if now.is_multiple_of(2) {
+        if MAPPING_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             return now;
         }
         tries += 1;
@@ -2991,6 +3035,18 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_ranges(&[])
+}
+
+/// Exclusively holds the stripes covering `[address, address + len)` while
+/// the runtime changes that mapping.
+pub fn title_memory_remapping_range(address: usize, len: usize) -> Remapping {
+    title_memory_remapping_ranges(&[(address, len)])
+}
+
+/// Exclusively holds all stripes covered by `ranges`, acquired by bucket
+/// index so concurrent changes cannot deadlock. An empty slice is global.
+pub fn title_memory_remapping_ranges(ranges: &[(usize, usize)]) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -3001,32 +3057,58 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let changing = mapping_writers(ranges);
+    MAPPING_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    CHANGING.set((true, false));
+    let id = NEXT_MAPPING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CHANGING.set((true, false, id));
     Remapping(changing)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] Vec<std::sync::RwLockReadGuard<'static, ()>>);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    title_memory_reading_ranges(&[])
+}
+
+/// Holds read stripes for one range of title memory.
+pub fn title_memory_reading_range(address: usize, len: usize) -> Reading {
+    title_memory_reading_ranges(&[(address, len)])
+}
+
+/// Holds read stripes for all ranges. An empty slice is global.
+pub fn title_memory_reading_ranges(ranges: &[(usize, usize)]) -> Reading {
+    Reading(mapping_readers(ranges))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    title_memory_reading_ranges_now(&[])
+}
+
+/// Tries to hold the stripes covering one range of title memory.
+pub fn title_memory_reading_range_now(address: usize, len: usize) -> Option<Reading> {
+    title_memory_reading_ranges_now(&[(address, len)])
+}
+
+/// Tries to hold read stripes for all ranges. An empty slice is global.
+pub fn title_memory_reading_ranges_now(ranges: &[(usize, usize)]) -> Option<Reading> {
+    let mut guards = Vec::new();
+    for bucket in mapping_buckets(ranges) {
+        match MAPPING[bucket].try_read() {
+            Ok(guard) => guards.push(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => guards.push(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
     }
+    Some(Reading(guards))
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
@@ -3053,11 +3135,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
+        let (active, _, id) = CHANGING.get();
+        CHANGING.set((active, true, id));
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
+        match g.changing.iter_mut().rev().find(|entry| entry.0 == id) {
+            Some((_, _, before)) if *before == first => *before = last,
+            _ => g.changing.push((id, first, last)),
         }
     }
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
@@ -5068,7 +5151,10 @@ mod tests {
 
 #[cfg(test)]
 mod mapping_tests {
-    use super::{title_memory_reading, title_memory_remapping};
+    use super::{
+        mapping_buckets, title_memory_reading, title_memory_reading_range, title_memory_remapping,
+        title_memory_remapping_range,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -5113,6 +5199,22 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn disjoint_ranges_do_not_block_each_other_and_buckets_are_deduplicated() {
+        const FIRST: usize = 0x1000_0000;
+        const DISJOINT: usize = FIRST + (1 << 22);
+        let reading = title_memory_reading_range(FIRST, 1);
+        let (sent, received) = mpsc::channel();
+        let remapping = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_range(DISJOINT, 1);
+            sent.send(()).unwrap();
+        });
+        assert!(received.recv_timeout(Duration::from_secs(1)).is_ok());
+        drop(reading);
+        remapping.join().unwrap();
+        assert_eq!(mapping_buckets(&[(FIRST, 1), (FIRST + 8, 4)]), vec![(FIRST >> 22) & 255]);
     }
 }
 

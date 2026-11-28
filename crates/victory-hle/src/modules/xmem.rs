@@ -663,11 +663,29 @@ pub(crate) fn stream_notice() -> bool {
 /// The views, changed by the title's mapping calls; held for as long as
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
+static REMAPPING: Mutex<()> = Mutex::new(());
 
 fn physical() -> Held {
     let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     HOLDING.set(true);
     Held(guard)
+}
+
+fn remapping_ranges(physical: &Physical, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut locked = ranges.to_vec();
+    for &(base, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = base.saturating_add(len);
+        if let Some((&view, (size, _))) = physical.views.range(..=base).next_back()
+            && view.saturating_add(*size) > base
+        {
+            locked.push((view, *size));
+        }
+        locked.extend(physical.views.range(base..end).map(|(&view, (size, _))| (view, *size)));
+    }
+    locked
 }
 
 thread_local! {
@@ -1319,13 +1337,16 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`). Taken before
-    // the views, as everywhere: a reader that holds it may fault into a
-    // lazy view and need the views to make it real ([`materialize`]).
-    let _changing = victory_gpu::title_memory_remapping();
+    // `unmap` remaps whole views and mapped views remain reservations until
+    // committed. Snapshot their affected ranges under `REMAPPING`, then
+    // release `PHYSICAL` before waiting for stripes: a lazy reader can hold
+    // a stripe while materializing a view under `PHYSICAL`.
+    let _serial = REMAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    let affected = {
+        let snapshot = physical();
+        remapping_ranges(&snapshot, &[(base, n.saturating_mul(PAGE))])
+    };
+    let _changing = victory_gpu::title_memory_remapping_ranges(&affected);
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -1424,9 +1445,12 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let lazy = lazy.then_some(Soft::NotedCopies);
     let _busy = Busy::begin();
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
-    // before the views, as there).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _serial = REMAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    let affected = {
+        let physical = physical();
+        remapping_ranges(&physical, &[(to, len)])
+    };
+    let _changing = victory_gpu::title_memory_remapping_ranges(&affected);
     let mut physical = physical();
     unmap(&mut physical, to, len);
     if from == 0 {
@@ -1597,8 +1621,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        let _serial = REMAPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = physical();
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1607,12 +1631,17 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
-            let slice = from.map(|from| physical.slice_at(from));
+            let slice = from.map(|from| snapshot.slice_at(from));
             ok &= !matches!(slice, Some(None));
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
+        let ranges: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+        let affected = remapping_ranges(&snapshot, &ranges);
+        drop(snapshot);
+        let _changing = victory_gpu::title_memory_remapping_ranges(&affected);
+        let mut physical = physical();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1627,8 +1656,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        let _serial = REMAPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = physical();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -1651,6 +1680,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
+        let ranges: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+        let affected = remapping_ranges(&snapshot, &ranges);
+        drop(snapshot);
+        let _changing = victory_gpu::title_memory_remapping_ranges(&affected);
+        let mut physical = physical();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -2860,6 +2894,22 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remapping_locks_cover_whole_overlapping_views() {
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            pages: 2,
+            window: std::sync::OnceLock::new(),
+            committed: vec![std::sync::atomic::AtomicU64::new(0)].into_boxed_slice(),
+        });
+        let mut physical = Physical::default();
+        physical.views.insert(0x1000_0000, (2 * PAGE, Slice { section, index: 0 }));
+        let requested = (0x1000_0000 + PAGE, PAGE / 2);
+        let ranges = remapping_ranges(&physical, &[requested]);
+        assert!(ranges.contains(&requested));
+        assert!(ranges.contains(&(0x1000_0000, 2 * PAGE)));
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
