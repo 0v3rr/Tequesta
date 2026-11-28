@@ -567,7 +567,7 @@ fn encode_pixel(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
                 let f = (f32::from(v) / 255.0).powi(2);
                 let bits = f.to_bits();
                 let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-                if exp < -14 { return 0; }
+                if exp < -14 { return [0, 0]; }
                 ((((exp + 15).clamp(0, 31) as u16) << 10) | ((bits & 0x7F_FFFF) >> 13) as u16).to_le_bytes()
             };
             dst[0..2].copy_from_slice(&half(r));
