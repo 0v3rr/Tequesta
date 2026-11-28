@@ -27,10 +27,14 @@ use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_LBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
@@ -38,11 +42,22 @@ use super::{Host, HostList, transition};
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const COLUMNS: u32 = 60;
+const MENU_W: u32 = 760;
+const MENU_H: u32 = 672;
+const PRESET_Y: u32 = 54;
+const PRESET_H: u32 = 34;
+const PRESET_W: u32 = 224;
+const PRESET_XS: [u32; 3] = [24, 268, 512];
+const BODY_TOP: u32 = 110;
+const BODY_BOTTOM: u32 = 592;
+const SECTION_H: u32 = 20;
+const ROW_H: u32 = 28;
+const VISIBLE_ROWS: usize = 18;
+/// Rows of the text fallback used by the key-binding and save-picking pages.
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
 const ROWS: usize = 20;
-const LINES: u32 = ROWS as u32 + 9;
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 2;
 const ABOUT_PRELOAD: [&str; 3] = [
@@ -106,6 +121,11 @@ enum DisplayRow {
     Item(usize),
 }
 
+enum MouseClick {
+    Preset(usize),
+    Row { row: usize, change: bool, activate: bool },
+}
+
 fn section(item: &Item) -> &'static str {
     match item.var {
         PRESET | DLSS | "VICTORY_DLSS_PRESET" | FRAMEGEN | "VICTORY_MENU_FG_TYPE" | MFG
@@ -160,6 +180,16 @@ const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 const REPO: &str = "TEQUESTA | GTA VI";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
+const BG: [u8; 3] = [15, 14, 24];
+const HEADER_BG: [u8; 3] = [24, 20, 36];
+const BORDER: [u8; 3] = [82, 66, 108];
+const ROW_HL: [u8; 3] = [44, 32, 62];
+const WHITE: [u8; 3] = [246, 244, 250];
+const MUTED: [u8; 3] = [172, 166, 194];
+const CORAL: [u8; 3] = [255, 102, 140];
+const AMBER: [u8; 3] = [255, 178, 84];
+const TEAL: [u8; 3] = [72, 224, 212];
+const RED: [u8; 3] = [245, 92, 96];
 
 /// A setting: the variable, its name in the menu, the values it takes
 /// (`""`: not set, the build's own default), and whether a change applies at once.
@@ -419,7 +449,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
 
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+    (MENU_W * scale, MENU_H * scale)
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -456,6 +486,97 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 3], pitch: usize) -> V
         }
     }
     out
+}
+
+struct Canvas {
+    rgb: Vec<[u8; 3]>,
+}
+
+impl Canvas {
+    fn new(fill: [u8; 3]) -> Self {
+        Self { rgb: vec![fill; (MENU_W * MENU_H) as usize] }
+    }
+
+    fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, colour: [u8; 3]) {
+        let x1 = (x + w).min(MENU_W) as usize;
+        let y1 = (y + h).min(MENU_H) as usize;
+        for yy in (y as usize).min(y1)..y1 {
+            self.rgb[yy * MENU_W as usize + (x as usize).min(x1)..yy * MENU_W as usize + x1].fill(colour);
+        }
+    }
+
+    fn border(&mut self, x: u32, y: u32, w: u32, h: u32, colour: [u8; 3]) {
+        if w == 0 || h == 0 { return; }
+        self.rect(x, y, w, 1, colour);
+        self.rect(x, y + h - 1, w, 1, colour);
+        self.rect(x, y, 1, h, colour);
+        self.rect(x + w - 1, y, 1, h, colour);
+    }
+
+    fn text(&mut self, mut x: u32, y: u32, px: u32, colour: [u8; 3], text: &str) {
+        for ch in text.bytes() {
+            let rows = glyph(ch.to_ascii_uppercase());
+            for (row, mask) in rows.into_iter().enumerate() {
+                for col in 0..5 {
+                    if mask & (1 << (4 - col)) != 0 {
+                        self.rect(x + col * px, y + row as u32 * px, px, px, colour);
+                    }
+                }
+            }
+            x += 6 * px;
+        }
+    }
+
+    fn pack(&self, format: DXGI_FORMAT, pitch: usize, scale: u32) -> Vec<u8> {
+        let bytes = match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => 4,
+            DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+            _ => return Vec::new(),
+        };
+        let height = (MENU_H * scale) as usize;
+        let mut out = vec![0; pitch * height];
+        let mut pixel = [0u8; 8];
+        for y in 0..MENU_H as usize {
+            for x in 0..MENU_W as usize {
+                encode_pixel(format, self.rgb[y * MENU_W as usize + x], &mut pixel[..bytes]);
+                for sy in 0..scale as usize {
+                    let row = (y * scale as usize + sy) * pitch;
+                    for sx in 0..scale as usize {
+                        let at = row + (x * scale as usize + sx) * bytes;
+                        out[at..at + bytes].copy_from_slice(&pixel[..bytes]);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn encode_pixel(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, 0xFF]),
+        DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, 0xFF]),
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let r = u32::from(r) * 1023 / 255;
+            let g = u32::from(g) * 1023 / 255;
+            let b = u32::from(b) * 1023 / 255;
+            dst[..4].copy_from_slice(&(r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes());
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            let half = |v: u8| {
+                let f = (f32::from(v) / 255.0).powi(2);
+                let bits = f.to_bits();
+                let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+                if exp < -14 { return 0; }
+                ((((exp + 15).clamp(0, 31) as u16) << 10) | ((bits & 0x7F_FFFF) >> 13) as u16).to_le_bytes()
+            };
+            dst[0..2].copy_from_slice(&half(r));
+            dst[2..4].copy_from_slice(&half(g));
+            dst[4..6].copy_from_slice(&half(b));
+            dst[6..8].copy_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        _ => {}
+    }
 }
 
 struct Buffers {
@@ -509,6 +630,15 @@ impl Buffers {
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
     }
+
+    fn write_canvas(&mut self, canvas: &Canvas) {
+        let picture = canvas.pack(self.format, self.pitch as usize, self.scale);
+        if picture.is_empty() { return; }
+        self.turn = (self.turn + 1) % UPLOADS;
+        // SAFETY: the upload buffer holds the full D3D12 footprint and is reused only after its turn completes.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+        self.fresh = true;
+    }
 }
 
 /// The menu of a presenter.
@@ -532,6 +662,10 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    mouse_down: bool,
+    mouse_click: Option<MouseClick>,
+    mouse_hover: Option<usize>,
+    mouse_preset_hover: Option<usize>,
 }
 
 impl Menu {
@@ -551,7 +685,7 @@ impl Menu {
                 _ => value,
             }
         }).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mouse_down: false, mouse_click: None, mouse_hover: None, mouse_preset_hover: None }
     }
 
     fn open() -> bool {
@@ -578,6 +712,7 @@ impl Menu {
         let mut out = Vec::new();
         let mut previous = "";
         for row in self.rows() {
+            if ITEMS.get(row).is_some_and(|item| item.var == PRESET) { continue; }
             let current = ITEMS.get(row).map_or("MENU ACTIONS", section);
             if current != previous {
                 out.push(DisplayRow::Section(current));
@@ -586,6 +721,13 @@ impl Menu {
             out.push(DisplayRow::Item(row));
         }
         out
+    }
+
+    fn visible_rows(&self) -> Vec<DisplayRow> {
+        let rows = self.display_rows();
+        let at = rows.iter().position(|row| matches!(row, DisplayRow::Item(i) if *i == self.at)).unwrap_or(0);
+        let first = at.saturating_sub(VISIBLE_ROWS / 2).min(rows.len().saturating_sub(VISIBLE_ROWS));
+        rows.into_iter().skip(first).take(VISIBLE_ROWS).collect()
     }
 
     /// The row shown `step` (+1 / -1) from the one picked, round the ends.
@@ -605,7 +747,7 @@ impl Menu {
         if let Some(b) = &self.binds {
             return self.bind_lines(b);
         }
-        let rows = self.display_rows();
+        let rows = self.visible_rows();
         let at = rows.iter().position(|row| matches!(row, DisplayRow::Item(i) if *i == self.at)).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(rows.len().saturating_sub(ROWS));
         let mut out = vec![
@@ -662,6 +804,159 @@ impl Menu {
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
+    }
+
+    fn pending_restart(&self) -> bool {
+        ITEMS.iter().enumerate().any(|(i, item)| self.values[i] != self.started[i] && !live(item))
+    }
+
+    fn paint_menu(&self) -> Canvas {
+        let mut c = Canvas::new(BG);
+        c.border(0, 0, MENU_W, MENU_H, BORDER);
+        c.rect(1, 1, MENU_W - 2, 46, HEADER_BG);
+        for x in 1..MENU_W - 1 {
+            let mid = MENU_W / 2;
+            let colour = if x < mid {
+                let t = x as f32 / mid as f32;
+                [255, (102.0 + 76.0 * t) as u8, (140.0 - 56.0 * t) as u8]
+            } else {
+                let t = (x - mid) as f32 / (MENU_W - mid) as f32;
+                [(255.0 - 183.0 * t) as u8, (178.0 + 46.0 * t) as u8, (84.0 + 128.0 * t) as u8]
+            };
+            c.rect(x, 1, 1, 3, colour);
+        }
+        c.text(24, 17, 2, CORAL, "TEQUESTA | GTA VI");
+        let status = if self.pending_restart() { "RESTART REQUIRED" } else { "READY" };
+        c.text(MENU_W - 24 - status.len() as u32 * 12, 17, 2,
+            if self.pending_restart() { AMBER } else { TEAL }, status);
+
+        let preset_i = ITEMS.iter().position(|item| item.var == PRESET).unwrap_or(0);
+        for (index, &(value, label)) in ITEMS[preset_i].values.iter().enumerate() {
+            let x = PRESET_XS[index];
+            let active = self.value(PRESET) == value;
+            let hovered = self.mouse_preset_hover == Some(index);
+            let selected = self.at == preset_i && active;
+            c.rect(x, PRESET_Y, PRESET_W, PRESET_H,
+                if selected || hovered { ROW_HL } else if active { HEADER_BG } else { BG });
+            c.border(x, PRESET_Y, PRESET_W, PRESET_H,
+                if selected || hovered { CORAL } else if active { TEAL } else { BORDER });
+            c.text(x + (PRESET_W - label.len() as u32 * 12) / 2, PRESET_Y + 10, 2,
+                if active { TEAL } else { WHITE }, label);
+        }
+
+        let rows = self.visible_rows();
+        let mut y = BODY_TOP;
+        for row in rows {
+            match row {
+                DisplayRow::Section(name) => {
+                    if y + SECTION_H > BODY_BOTTOM { break; }
+                    c.text(24, y + 5, 1, AMBER, name);
+                    c.rect(24, y + SECTION_H - 2, MENU_W - 48, 1, BORDER);
+                    y += SECTION_H;
+                }
+                DisplayRow::Item(index) => {
+                    if y + ROW_H > BODY_BOTTOM { break; }
+                    let selected = self.at == index || self.mouse_hover == Some(index);
+                    if selected {
+                        c.rect(14, y, MENU_W - 28, ROW_H - 1, ROW_HL);
+                        c.rect(14, y, 3, ROW_H - 1, CORAL);
+                        c.text(24, y + 7, 2, CORAL, ">>");
+                    }
+                    if let Some(item) = ITEMS.get(index) {
+                        c.text(52, y + 7, 2, WHITE, item.label);
+                        let shown = shown_value(item, &self.values[index]);
+                        let value_colour = if matches!(shown.as_str(), "OFF" | "DISABLED" | "NOT SET") {
+                            RED
+                        } else if live(item) || !matches!(shown.as_str(), "WINDOWED" | "NONE") {
+                            TEAL
+                        } else { MUTED };
+                        let value = format!("< {shown} >");
+                        c.text(MENU_W - 24 - value.len() as u32 * 12, y + 7, 2, value_colour, &value);
+                    } else {
+                        c.text(52, y + 7, 2, WHITE, ACTIONS[index - ITEMS.len()]);
+                    }
+                    y += ROW_H;
+                }
+            }
+        }
+
+        c.rect(24, 608, MENU_W - 48, 1, BORDER);
+        let note = if self.note.is_empty() {
+            if ITEMS.get(self.at).is_some_and(|item| item.var == MFG) { "MFG UNLOCKER IS AN UNSUPPORTED THIRD-PARTY MOD." }
+            else if ITEMS.get(self.at).is_some_and(|item| item.var == PRESET) { "PRESETS APPLY RELATED GRAPHICS SETTINGS AND SAVE THEM." }
+            else if self.pending_restart() { "* CHANGES MARKED FOR RESTART ARE SAVED TO VICTORY-SETTINGS.TXT." }
+            else { "SETTINGS ARE SHARED THROUGH VICTORY-SETTINGS.TXT." }
+        } else { self.note.as_str() };
+        c.text(24, 620, 1, AMBER, &note.chars().take(118).collect::<String>());
+        c.text(24, 642, 1, MUTED, "UP/DOWN NAVIGATE  LEFT/RIGHT CHANGE  ENTER SELECT  F1/ESC CLOSE");
+        c.text(24, 656, 1, MUTED, "MOUSE: HOVER TO SELECT  CLICK PRESET  CLICK VALUE TO CHANGE");
+        c
+    }
+
+    fn poll_mouse(&mut self, width: u32, height: u32, scale: u32) {
+        self.mouse_click = None;
+        self.mouse_hover = None;
+        self.mouse_preset_hover = None;
+        if !Self::open() { self.mouse_down = false; return; }
+        let hwnd = unsafe { GetForegroundWindow() };
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+        let mut point = POINT::default();
+        let mut area = RECT::default();
+        let mut origin = POINT::default();
+        if process != std::process::id()
+            || unsafe { GetCursorPos(&mut point) } == 0
+            || unsafe { GetClientRect(hwnd, &mut area) } == 0
+            || unsafe { ClientToScreen(hwnd, &mut origin) } == 0
+        {
+            self.mouse_down = false;
+            return;
+        }
+        let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+        let clicked = down && !self.mouse_down;
+        self.mouse_down = down;
+        let cw = (area.right - area.left).max(1) as i64;
+        let ch = (area.bottom - area.top).max(1) as i64;
+        let px = (i64::from(point.x - origin.x) * i64::from(width) / cw) as i32;
+        let py = (i64::from(point.y - origin.y) * i64::from(height) / ch) as i32;
+        let panel_w = (MENU_W * scale) as i32;
+        let panel_h = (MENU_H * scale) as i32;
+        let x = (px - (width as i32 - panel_w).max(0) / 2) / scale as i32;
+        let y = (py - (height as i32 - panel_h).max(0) / 2) / scale as i32;
+        if !(0..MENU_W as i32).contains(&x) || !(0..MENU_H as i32).contains(&y) { return; }
+        if (PRESET_Y as i32..(PRESET_Y + PRESET_H) as i32).contains(&y) {
+            for (index, &left) in PRESET_XS.iter().enumerate() {
+                if (left as i32..(left + PRESET_W) as i32).contains(&x) {
+                    self.mouse_preset_hover = Some(index);
+                    if clicked { self.mouse_click = Some(MouseClick::Preset(index)); }
+                    return;
+                }
+            }
+        }
+        let mut row_y = BODY_TOP;
+        for row in self.visible_rows() {
+            match row {
+                DisplayRow::Section(_) => {
+                    if row_y + SECTION_H > BODY_BOTTOM { break; }
+                    row_y += SECTION_H;
+                }
+                DisplayRow::Item(index) => {
+                    if row_y + ROW_H > BODY_BOTTOM { break; }
+                    if (row_y as i32..(row_y + ROW_H) as i32).contains(&y) {
+                        self.mouse_hover = Some(index);
+                        if clicked {
+                            self.mouse_click = Some(MouseClick::Row {
+                                row: index,
+                                change: x >= (MENU_W - 190) as i32,
+                                activate: index >= ITEMS.len(),
+                            });
+                        }
+                        return;
+                    }
+                    row_y += ROW_H;
+                }
+            }
+        }
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
@@ -1013,10 +1308,34 @@ impl Menu {
         }
     }
 
+    fn select_preset(&mut self, index: usize) {
+        let Some(i) = ITEMS.iter().position(|item| item.var == PRESET) else { return };
+        let Some((value, _)) = ITEMS[i].values.get(index) else { return };
+        self.at = i;
+        self.values[i] = (*value).to_owned();
+        self.apply_preset(value);
+        self.note.clear();
+        self.changed = true;
+        self.save();
+    }
+
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
-        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        let mut pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        if Self::open() {
+            if let Some(click) = self.mouse_click.take() {
+                match click {
+                    MouseClick::Preset(index) => self.select_preset(index),
+                    MouseClick::Row { row, change, activate } => {
+                        self.at = row;
+                        self.changed = true;
+                        if activate { pressed.push(VK_RETURN); }
+                        else if change { pressed.push(VK_RIGHT); }
+                    }
+                }
+            }
+        }
         if pressed.is_empty() {
             self.hear_binding();
             return;
@@ -1147,6 +1466,7 @@ impl Menu {
         }
         // Closed: compilation status takes the top centre; the FPS line uses the top left.
         let open = Self::open();
+        let main_menu = open && !self.picking && self.binds.is_none();
         let progress = if open { None } else { compile_line() };
         let centered = progress.is_some();
         let line = if open { None } else { progress.or_else(fps_line) };
@@ -1156,7 +1476,12 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
+        let scale = if open { (height / MENU_H).clamp(1, 2) } else { (height / 540).max(1) };
+        if main_menu {
+            let old_hover = (self.mouse_hover, self.mouse_preset_hover);
+            self.poll_mouse(width, height, scale);
+            if old_hover != (self.mouse_hover, self.mouse_preset_hover) { self.changed = true; }
+        }
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, format, scale);
@@ -1167,9 +1492,14 @@ impl Menu {
             self.painted = line.clone();
             self.changed = true;
         }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        let canvas = (self.changed && main_menu).then(|| self.paint_menu());
+        let lines = (self.changed && canvas.is_none())
+            .then(|| line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()]));
         let Some(buffers) = &mut self.buffers else { return };
-        if let Some(lines) = lines {
+        if let Some(canvas) = canvas {
+            self.changed = false;
+            buffers.write_canvas(&canvas);
+        } else if let Some(lines) = lines {
             self.changed = false;
             buffers.write(&lines);
         }
