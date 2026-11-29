@@ -86,20 +86,23 @@ fn parse_github_slug(url: &str) -> Option<String> {
     None
 }
 
-fn parse_ver(s: &str) -> (u32, u32, u32) {
+/// A version as four numbers: `0.1.4.2` is (0, 1, 4, 2), `0.2` is (0, 2, 0, 0).
+///
+/// Four, not three: the releases since 0.1.4.1 carry a fourth number, and with three
+/// `0.1.4.1` and `0.1.4.2` both parsed to (0, 1, 4) - the launcher saw every release as the
+/// one it was running and offered no update (fixed 2026-11-29).
+fn parse_ver(s: &str) -> [u32; 4] {
     let clean = s.trim().trim_start_matches(['v', 'V']);
-    let mut parts = clean.split('.').map(|p| {
-        p.chars()
+    let mut out = [0u32; 4];
+    for (i, part) in clean.split('.').take(4).enumerate() {
+        out[i] = part
+            .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect::<String>()
             .parse::<u32>()
-            .unwrap_or(0)
-    });
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
+            .unwrap_or(0);
+    }
+    out
 }
 
 pub fn spawn_check_release(repo_slug: String, tx: mpsc::Sender<UpdateEvent>) {
@@ -354,4 +357,21 @@ fn stream_cmd(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ver;
+
+    /// The fourth number counts: 0.1.4.2 is newer than 0.1.4.1 (it was not, while versions
+    /// were read as three numbers, and the launcher offered no update from 0.1.4.1 on).
+    #[test]
+    fn a_fourth_version_number_is_newer() {
+        assert!(parse_ver("v0.1.4.2") > parse_ver("0.1.4.1"));
+        assert!(parse_ver("0.1.4.1") > parse_ver("0.1.4"));
+        assert!(parse_ver("0.1.4.2") > parse_ver("TEQUESTA_VERSION"));
+        assert_eq!(parse_ver("v0.2"), [0, 2, 0, 0]);
+        assert_eq!(parse_ver("0.1.4.1-dev.20261129.abc"), [0, 1, 4, 1]);
+        assert_eq!(parse_ver(""), [0, 0, 0, 0]);
+    }
 }

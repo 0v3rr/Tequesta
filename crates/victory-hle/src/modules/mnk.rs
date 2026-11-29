@@ -109,15 +109,48 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+/// The file the key binds are in: `VICTORY_MNK_BINDINGS` when the launcher passed one (it does
+/// while CUSTOM KEY BINDINGS is on), else, with `VICTORY_MNK=1`, `bindings.ini` beside the
+/// runtime and then under `%LOCALAPPDATA%\victory` - a runtime started by a script or another
+/// launcher finds the same file the launcher would have passed. Without `VICTORY_MNK=1` the
+/// keyboard feeds no stand-in pad through these binds at all (only the title's own keys).
+fn bindings_file() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("VICTORY_MNK_BINDINGS") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    if !std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.to_path_buf())) {
+        seen.push(dir.join("bindings.ini"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        seen.push(std::path::PathBuf::from(local).join("victory").join("bindings.ini"));
+    }
+    seen.into_iter().find(|path| path.is_file())
+}
+
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
+    let Some(file) = bindings_file() else {
+        return None;
+    };
+    match std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|s| parse(&s))
     {
-        Ok(b) => Some(b),
+        Ok(b) => {
+            tracing::info!(
+                path = %file.display(),
+                buttons = b.buttons.len(),
+                axes = b.axes.iter().map(Vec::len).sum::<usize>(),
+                sensitivity = b.sensitivity,
+                "mouse and keyboard: bindings read (F4 toggles vehicle mode)"
+            );
+            Some(b)
+        }
         Err(e) => {
-            eprintln!("Mouse and keyboard disabled: {e}");
+            tracing::warn!(path = %file.display(), error = %e, "mouse and keyboard disabled: the bindings file does not read");
             None
         }
     }
@@ -271,7 +304,8 @@ pub(super) fn sample() -> Option<PadState> {
     static PREV_F4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let f4_down = held(0x73); // VK_F4
     if f4_down && !PREV_F4.swap(true, Relaxed) {
-        VEHICLE_MODE.fetch_xor(true, Relaxed);
+        let was = VEHICLE_MODE.fetch_xor(true, Relaxed);
+        tracing::info!(vehicle = !was, "F4: vehicle mode");
     }
     if !f4_down { PREV_F4.store(false, Relaxed); }
 
