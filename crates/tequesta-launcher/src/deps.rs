@@ -77,11 +77,23 @@ fn find_streamline_dir(roots: &[PathBuf], max_depth: usize) -> Option<PathBuf> {
     None
 }
 
+pub fn persistent_streamline_dir(exe_dir: &Path) -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app_data).join("Tequesta").join("deps").join("streamline");
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+    let p = exe_dir.join("deps").join("streamline");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
 pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
     let mut sl_candidates = Vec::new();
     if let Some(env_dir) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
         sl_candidates.push(PathBuf::from(env_dir));
     }
+    sl_candidates.push(persistent_streamline_dir(exe_dir));
     sl_candidates.push(exe_dir.join("deps").join("streamline"));
     sl_candidates.push(exe_dir.join("deps"));
     if let Some(repo) = repo_dir {

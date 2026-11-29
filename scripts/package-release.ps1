@@ -1,3 +1,4 @@
+$version = "0.1.1"
 param(
     [switch]$IncludeDeps
 )
@@ -11,7 +12,7 @@ try {
 
     $DistRoot = Join-Path $RepoRoot "dist"
     $StageDir = Join-Path $DistRoot "Tequesta-win64"
-    $ZipPath  = Join-Path $DistRoot "Tequesta-win64.zip"
+    $ZipPath  = Join-Path $DistRoot "Tequesta-$version-portable.zip"
 
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
     if (Test-Path $ZipPath)  { Remove-Item $ZipPath -Force }

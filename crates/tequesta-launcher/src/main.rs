@@ -330,6 +330,7 @@ impl TequestaApp {
                 }
             }
             if done {
+                std::thread::sleep(std::time::Duration::from_millis(80));
                 self.dl_busy = false;
                 self.dl_rx = None;
                 self.deps = detect_deps(&self.exe_dir, self.repo_dir.as_deref());
@@ -919,6 +920,28 @@ impl eframe::App for TequestaApp {
                 }
             });
     }
+}
+
+fn load_viewport_icon() -> Option<egui::IconData> {
+    let candidates = [
+        PathBuf::from("assets/tequesta_256.png"),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("assets/tequesta_256.png"))).unwrap_or_default(),
+    ];
+    for p in candidates {
+        if p.is_file() {
+            if let Ok(bytes) = std::fs::read(&p) {
+                if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() > 24 {
+                    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                    if w > 0 && h > 0 {
+                        // Repli via image décodée ou fallback RGBA minimal si pas de crate image
+                        let _ = (w, h);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn main() -> eframe::Result<()> {
