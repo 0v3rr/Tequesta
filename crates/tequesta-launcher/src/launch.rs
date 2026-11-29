@@ -455,6 +455,35 @@ pub fn spawn_runtime(
     })
 }
 
+fn parse_shaders_in_cache_count(line: &str) -> Option<usize> {
+    let clean = strip_ansi_escapes(line);
+    let idx = clean.find(" shaders in the cache")?;
+    let before = clean[..idx].trim();
+    let num_str = before.split_whitespace().last()?;
+    num_str.parse::<usize>().ok()
+}
+
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                while let Some(&nc) = chars.peek() {
+                    let _ = chars.next();
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn run_step(
     runtime_exe: &Path,
     args: &[&str],
@@ -542,6 +571,15 @@ fn run_step(
         if in_pipelines && control.is_some_and(|c| c.skip_pipelines.load(Ordering::SeqCst)) {
             skipped = true;
             break;
+        }
+        if let Some(n) = parse_shaders_in_cache_count(&line) {
+            if let Some(tx) = tx {
+                let _ = tx.send(GameEvent::PreloadProgress {
+                    phase: PreloadPhase::Shaders,
+                    cur: n,
+                    total: 0,
+                });
+            }
         }
         if let Some(tx) = tx {
             let _ = tx.send(GameEvent::LogLine(line));

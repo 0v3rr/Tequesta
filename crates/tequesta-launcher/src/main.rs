@@ -699,18 +699,29 @@ impl eframe::App for TequestaApp {
                                     let info = if tr.shaders.total > 0 {
                                         format!("{:.1}%  ({} / {})", s_frac * 100.0, tr.shaders.cur, tr.shaders.total)
                                     } else if tr.shaders.done {
-                                        "100.0%".to_owned()
+                                        format!("100.0%  ({} cached)", tr.shaders.cur.max(1))
+                                    } else if tr.shaders.cur > 0 {
+                                        format!("{} cached  (compiling...)", tr.shaders.cur)
                                     } else {
                                         "0.0%".to_owned()
                                     };
                                     ui.label(egui::RichText::new(info).color(WHITE).monospace());
                                 });
                             });
-                            let s_bar = if tr.shaders.total == 0 && !tr.shaders.done {
-                                egui::ProgressBar::new(0.0).animate(true).text("Compiling shaders...")
+                            let dyn_frac = if tr.shaders.total > 0 {
+                                s_frac
+                            } else if tr.shaders.done {
+                                1.0
+                            } else if tr.shaders.cur > 0 {
+                                // Progression animée croissante qui approche 0.95 sans stagner à 0%
+                                let approx = (tr.shaders.cur as f32 / 12000.0).clamp(0.05, 0.92);
+                                approx
                             } else {
-                                egui::ProgressBar::new(s_frac).text(if tr.shaders.done { "Shaders ready" } else { "Compiling shaders..." })
+                                0.0
                             };
+                            let s_bar = egui::ProgressBar::new(dyn_frac)
+                                .animate(!tr.shaders.done)
+                                .text(if tr.shaders.done { "Shaders ready" } else { "Compiling shaders..." });
                             ui.add(s_bar);
 
                             ui.add_space(10.0);
