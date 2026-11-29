@@ -352,6 +352,20 @@ pub const SETTINGS_DEFS: &[SettingDef] = &[
     },
     SettingDef {
         tab: SettingTab::Controls,
+        var: "VICTORY_KEYBOARD",
+        label: "Keyboard Device",
+        values: &[("", "ON (KEYBOARD + PAD)"), ("0", "OFF (GAMEPAD ONLY)")],
+        note: "OFF: the keyboard is no device, no stand-in pad, and reads no binds.",
+    },
+    SettingDef {
+        tab: SettingTab::Controls,
+        var: "VICTORY_GAMEPAD_SHIM",
+        label: "Gamepad Provider",
+        values: &[("", "GAMEPAD FIRST (MICROSOFT GAMEINPUT)"), ("0", "SYSTEM XINPUT ONLY")],
+        note: "GameInput's XInput first, then the system one: catches pads the system API misses.",
+    },
+    SettingDef {
+        tab: SettingTab::Controls,
         var: "VICTORY_IME_ENGLISH",
         label: "English Keyboard Layout",
         values: UNSET_ON,
@@ -522,12 +536,16 @@ impl VictorySettings {
                 (FPS_VAR, "60"),
                 (DLSS_PRESET_VAR, "m"),
             ],
+            // The config measured as the fastest in the played scene
+            // (ultraperformance upscaling, 1080p rendered to 1440, frame
+            // generation off): the default, and BALANCED RTX.
             _ => &[
-                (DLSS_VAR, "balanced"),
-                (FRAMEGEN_VAR, "2"),
+                (DLSS_VAR, "ultraperformance"),
+                (FRAMEGEN_VAR, "0"),
                 (FG_TYPE_VAR, "auto"),
                 (CONSOLE_VAR, "series-x"),
-                (X_RES_VAR, "1440"),
+                (X_RES_VAR, "1080to1440"),
+                (S_RES_VAR, "1080"),
                 (FPS_VAR, "120"),
                 (DLSS_PRESET_VAR, "k"),
             ],

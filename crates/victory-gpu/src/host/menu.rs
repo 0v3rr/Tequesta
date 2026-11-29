@@ -253,6 +253,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FULLSCREEN", label: "DISPLAY MODE", values: &[("", "WINDOWED"), ("1", "BORDERLESS FULLSCREEN")], live: false },
     Item { var: "VICTORY_MNK", label: "CUSTOM KEY BINDINGS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_KEYBOARD", label: "KEYBOARD DEVICE", values: &[("", "ON"), ("0", "OFF (GAMEPAD ONLY)")], live: false },
+    Item { var: "VICTORY_GAMEPAD_SHIM", label: "GAMEPAD PROVIDER", values: &[("", "GAMEINPUT FIRST"), ("0", "SYSTEM XINPUT ONLY")], live: false },
     Item { var: BINDS, label: "EDIT KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD LAYOUT", values: UNSET_ON, live: false },
 ];
