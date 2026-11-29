@@ -2333,7 +2333,10 @@ impl State {
                     }
                 }
             }
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+            // Renderer port 5 (VICTORY_PORT_CBV=1): a root constant buffer is
+            // translated to read its bytes as a raw SRV, so bind it as one.
+            let cbv_srv = crate::port_cbv::on();
+            for (views, srv) in [(&stage.root_cbvs, cbv_srv), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
