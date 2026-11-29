@@ -4,8 +4,11 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`crash`]: the text report a crash leaves beside the log, which the
+//!   launcher offers to send.
 
 pub mod config;
+pub mod crash;
 pub mod logging;
 pub mod policy;
 

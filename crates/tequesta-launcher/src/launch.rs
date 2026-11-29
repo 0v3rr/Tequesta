@@ -365,6 +365,9 @@ pub fn build_launch_env(
         "VICTORY_MENU_FILE".to_owned(),
         settings_file.to_string_lossy().into_owned(),
     );
+    // The build the launcher is: a crash report names it, and the runtime has no other way
+    // to know (its own crate version stays 0.1.4).
+    env.insert("TEQUESTA_APP_VERSION".to_owned(), env!("TEQUESTA_VERSION").to_owned());
     env.insert(
         "VICTORY_MENU_PLAY".to_owned(),
         launcher_exe.to_string_lossy().into_owned(),

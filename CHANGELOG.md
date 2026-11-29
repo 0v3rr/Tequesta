@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6
+
+### Added
+
+- **Crash reports.** A run that panics or ends with an error writes `crash-<date>-<time>.txt` beside its log: the build, the failure, the thread and backtrace, the GPU/driver lines, the `VICTORY_*` settings of the run, and the log's last 256 KiB. When the game ends unexpectedly the launcher asks: **Open a GitHub issue** (the report opens in your browser, prefilled, with `crash` and your profile path redacted - you submit it), **Save report...** (a zip with the report, the log and the settings), **Copy report**, or **Dismiss**. Nothing is sent by itself. `docs/crash-reports.md` has the details, and why it is a prefilled issue rather than a silent upload.
+
 ## 0.1.5
 
 ### Fixed

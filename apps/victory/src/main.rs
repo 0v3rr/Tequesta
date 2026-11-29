@@ -417,6 +417,18 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // A panic or an error leaves a report beside the run's log, for the launcher to offer.
+    victory_core::crash::install();
+    let result = entry();
+    if let Err(error) = &result
+        && let Some(path) = victory_core::crash::report_error(error)
+    {
+        eprintln!("tequesta: crash report written to {}", path.display());
+    }
+    result
+}
+
+fn entry() -> Result<()> {
     #[cfg(windows)]
     match_d3d12_core();
     // Before anything else can take the address space it needs.
@@ -453,6 +465,11 @@ fn main() -> Result<()> {
             && bare
         {
             eprintln!("Error: {e:#}");
+            // Written before the window is held, so the report exists even if the user
+            // closes it with the console.
+            if let Some(path) = victory_core::crash::report_error(e) {
+                eprintln!("tequesta: crash report written to {}", path.display());
+            }
             play::hold_window();
         }
         return done;

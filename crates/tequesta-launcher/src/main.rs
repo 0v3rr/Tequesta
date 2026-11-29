@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod crash;
 mod deps;
 mod launch;
 mod theme;
@@ -60,6 +61,11 @@ struct TequestaApp {
     upd_progress: Option<(String, u64, Option<u64>)>,
     upd_rx: Option<mpsc::Receiver<UpdateEvent>>,
     latest_release: Option<ReleaseInfo>,
+
+    /// The run's log, for a crash report.
+    log_path: Option<PathBuf>,
+    /// A crash dialog waiting to be answered.
+    crash: Option<crash::CrashDialog>,
 
     logs: Vec<String>,
 }
@@ -132,6 +138,8 @@ impl TequestaApp {
             upd_progress: None,
             upd_rx: None,
             latest_release: None,
+            log_path: None,
+            crash: None,
             logs: Vec::new(),
         };
 
@@ -244,6 +252,7 @@ impl TequestaApp {
             for ev in game_events {
                 match ev {
                     GameEvent::Started { log_path } => {
+                        self.log_path = Some(log_path.clone());
                         self.push_log(format!("Runtime started. Log: {}", log_path.display()));
                     }
                     GameEvent::PreloadProgress { phase, cur, total } => {
@@ -283,6 +292,22 @@ impl TequestaApp {
                             Ok(code) => {
                                 self.status_msg = format!("Game exited (code {code}).");
                                 self.push_log(format!("Runtime exited with code {code}."));
+                                // A run that failed leaves a report beside its log; the
+                                // dialog offers to send it. Nothing is sent by itself.
+                                if code != 0 {
+                                    let dialog = crash::CrashDialog::find(
+                                        self.log_path.as_deref(),
+                                        code,
+                                    );
+                                    self.push_log(format!(
+                                        "Crash report: {}",
+                                        dialog.report_path.as_ref().map_or_else(
+                                            || "none written by the run".to_owned(),
+                                            |path| path.display().to_string()
+                                        )
+                                    ));
+                                    self.crash = Some(dialog);
+                                }
                             }
                             Err(e) => {
                                 self.status_msg = format!("Launch error: {e}");
@@ -925,6 +950,116 @@ impl eframe::App for TequestaApp {
                     });
                 }
             });
+
+        self.draw_crash_dialog(ctx);
+    }
+
+}
+
+impl TequestaApp {
+    /// The window a crash opens: what the run left behind, and the ways to send it.
+    /// Nothing is sent by the launcher; the issue page opens in the browser, filled in.
+    fn draw_crash_dialog(&mut self, ctx: &egui::Context) {
+        let Some(crash) = &mut self.crash else {
+            return;
+        };
+        let mut close = false;
+        egui::Window::new("TEQUESTA STOPPED")
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::Vec2::new(760.0, 520.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "The game ended unexpectedly (exit code {}).",
+                        crash.code
+                    ))
+                    .color(CORAL)
+                    .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Send a report? It holds the failure, the backtrace, the GPU and settings \
+                         lines, and the end of the log. Nothing is sent unless you send it: the \
+                         issue opens in your browser for you to submit.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(crash.headline())
+                        .monospace()
+                        .size(12.0)
+                        .color(WHITE),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "report: {}",
+                        crash
+                            .report_path
+                            .as_ref()
+                            .map_or_else(|| "(none written)".to_owned(), |path| path.display().to_string())
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        let shown: String = crash
+                            .report
+                            .lines()
+                            .filter(|line| !line.starts_with("setting=") || line.contains("LEAVE_OUT") || line.contains("DLSS"))
+                            .take(80)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.label(egui::RichText::new(shown).monospace().size(10.5).color(MUTED));
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let slug = self.github_repo.clone();
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("OPEN A GITHUB ISSUE").strong().color(TEAL))
+                                .min_size(egui::Vec2::new(205.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        crash.open_issue(&slug);
+                    }
+                    if ui.button("Save report...").clicked() {
+                        let suggested = crash
+                            .log_path
+                            .as_ref()
+                            .and_then(|log| log.file_stem().map(|stem| format!("{}-report.zip", stem.to_string_lossy())))
+                            .unwrap_or_else(|| "tequesta-report.zip".to_owned());
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(suggested)
+                            .add_filter("Zip", &["zip"])
+                            .save_file()
+                        {
+                            crash.save(&path);
+                        }
+                    }
+                    if ui.button("Copy report").clicked() {
+                        ctx.copy_text(crash.report.clone());
+                        crash.status = "Report copied to the clipboard.".to_owned();
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        close = true;
+                    }
+                });
+                if !crash.status.is_empty() {
+                    ui.label(egui::RichText::new(&crash.status).color(AMBER).size(11.0));
+                }
+            });
+        if close {
+            self.crash = None;
+        }
     }
 }
 
