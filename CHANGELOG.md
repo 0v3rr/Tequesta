@@ -21,6 +21,12 @@
   (`VICTORY_GAMEPAD_SHIM=0` opts out), with the system XInput DLLs as
   fallbacks.
 
+### Stability
+
+- **Command queue `Suspend` / `Resume` (0xb8 / 0xc0) answer `S_OK`** instead
+  of `E_NOTIMPL`. The title no longer sees a failed suspend, so the console's
+  pause path is a no-op rather than an error.
+
 ### Performance
 
 - **Dirty ranges of host copies in the card's memory go behind an `Arc`
