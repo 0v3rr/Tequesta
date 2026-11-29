@@ -146,7 +146,7 @@ fn check_release_inner(repo_slug: &str) -> Result<ReleaseInfo, String> {
 
     let (download_url, asset_name, asset_size) =
         chosen.ok_or_else(|| "No .zip release asset found.".to_owned())?;
-    let current = parse_ver(env!("CARGO_PKG_VERSION"));
+    let current = parse_ver(env!("TEQUESTA_VERSION"));
     let latest = parse_ver(&tag);
 
     Ok(ReleaseInfo {

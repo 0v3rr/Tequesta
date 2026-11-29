@@ -31,6 +31,7 @@ fn find_rc() -> Option<PathBuf> {
 }
 
 fn main() {
+    emit_tequesta_version();
     println!("cargo:rerun-if-changed=../../assets/tequesta.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winres::WindowsResource::new();
@@ -41,5 +42,40 @@ fn main() {
         if let Err(err) = res.compile() {
             println!("cargo:warning=winres skipped ({err}); continuing build");
         }
+    }
+}
+
+
+fn emit_tequesta_version() {
+    println!("cargo:rerun-if-env-changed=TEQUESTA_BUILD_VERSION");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    if let Ok(v) = std::env::var("TEQUESTA_BUILD_VERSION") {
+        let v = v.trim();
+        if !v.is_empty() {
+            println!("cargo:rustc-env=TEQUESTA_VERSION={v}");
+            return;
+        }
+    }
+    let base = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    if base.ends_with("-dev") {
+        let sha = std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "nogit".into());
+        let date = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Date -Format yyyyMMdd"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "00000000".into());
+        println!("cargo:rustc-env=TEQUESTA_VERSION={base}.{date}.{sha}");
+    } else {
+        println!("cargo:rustc-env=TEQUESTA_VERSION={base}");
     }
 }

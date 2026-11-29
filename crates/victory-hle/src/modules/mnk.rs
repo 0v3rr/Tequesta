@@ -261,16 +261,42 @@ pub(super) fn sample() -> Option<PadState> {
         .axes
         .each_ref()
         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+
+    // Toggle Vehicle Mode manually on F4 (no auto-toggle on F to avoid desync).
+    static VEHICLE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PREV_F4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let f4_down = held(0x73); // VK_F4
+    if f4_down && !PREV_F4.swap(true, Relaxed) {
+        VEHICLE_MODE.fetch_xor(true, Relaxed);
+    }
+    if !f4_down { PREV_F4.store(false, Relaxed); }
+
+    let mut buttons = b
+        .buttons
+        .iter()
+        .filter(|(vk, _)| held(*vk))
+        .fold(0, |v, (_, bit)| v | bit);
+
+    let (left_trigger, right_trigger, left_y) = if VEHICLE_MODE.load(Relaxed) {
+        if held(0x20) {
+            // Space -> RB (Handbrake) instead of X (Jump)
+            buttons = (buttons & !X) | RIGHT_SHOULDER;
+        }
+        if axes[1] > 0.0 {
+            // Mouse1 -> LB (Drive-by shoot)
+            buttons |= LEFT_SHOULDER;
+        }
+        (axes[4], axes[5], 0.0)
+    } else {
+        (axes[0], axes[1], axes[5] - axes[4])
+    };
+
     Some(PadState {
-        buttons: b
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(0, |v, (_, bit)| v | bit),
-        left_trigger: axes[0],
-        right_trigger: axes[1],
+        buttons,
+        left_trigger,
+        right_trigger,
         left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
+        left_y,
         right_x: m.stick[0],
         right_y: m.stick[1],
     })

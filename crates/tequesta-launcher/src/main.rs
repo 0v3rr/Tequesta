@@ -496,7 +496,7 @@ impl eframe::App for TequestaApp {
                                     .strong()
                                     .size(20.0),
                             );
-                            vice_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), TEAL);
+                            vice_badge(ui, concat!("v", env!("TEQUESTA_VERSION")), TEAL);
                             if self.repo_dir.is_some() {
                                 vice_badge(ui, "DEV REPO", AMBER);
                             }
@@ -780,19 +780,19 @@ impl eframe::App for TequestaApp {
                         ui.add_space(10.0);
                         section_card(ui, "KEY BINDINGS (bindings.ini)", |ui| {
                             ui.horizontal(|ui| {
-                                if ui.button("Preset: GTA V PC (AZERTY)").clicked() {
-                                    self.bindings = bindings::KeyBindings::preset_gtav_azerty();
+                                if ui.button("Preset: GTA VI PC (AZERTY)").clicked() {
+                                    self.bindings = bindings::KeyBindings::preset_gtavi_azerty();
                                     self.settings.set("VICTORY_MNK", "1");
                                     let _ = self.bindings.save(&self.bindings_path);
                                     self.save_all();
-                                    self.status_msg = "Applied GTA V PC (AZERTY) preset.".to_owned();
+                                    self.status_msg = "Applied GTA VI PC (AZERTY) preset.".to_owned();
                                 }
-                                if ui.button("Preset: GTA V PC (QWERTY)").clicked() {
-                                    self.bindings = bindings::KeyBindings::preset_gtav_qwerty();
+                                if ui.button("Preset: GTA VI PC (QWERTY)").clicked() {
+                                    self.bindings = bindings::KeyBindings::preset_gtavi_qwerty();
                                     self.settings.set("VICTORY_MNK", "1");
                                     let _ = self.bindings.save(&self.bindings_path);
                                     self.save_all();
-                                    self.status_msg = "Applied GTA V PC (QWERTY) preset.".to_owned();
+                                    self.status_msg = "Applied GTA VI PC (QWERTY) preset.".to_owned();
                                 }
                                 if ui.button(egui::RichText::new("Save Bindings").color(TEAL).strong()).clicked() {
                                     self.settings.set("VICTORY_MNK", "1");
@@ -805,6 +805,12 @@ impl eframe::App for TequestaApp {
                                     }
                                 }
                             });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Vehicle Mode (toggle on F4): MoveUp = RT, MoveDown = LT, Space = RB (Handbrake), Mouse1 = LB (Drive-by).")
+                                    .small()
+                                    .color(MUTED),
+                            );
                             ui.add_space(6.0);
                             egui::Grid::new("bindings_grid")
                                 .num_columns(2)

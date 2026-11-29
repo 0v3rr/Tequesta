@@ -4,26 +4,26 @@ use anyhow::{Context, Result};
 
 pub const BINDING_LABELS: &[(&str, &str)] = &[
     ("Sensitivity", "Mouse Sensitivity (stick/px)"),
-    ("MoveUp", "Move Forward"),
-    ("MoveDown", "Move Backward"),
+    ("MoveUp", "Move Forward (Vehicle: Accelerate)"),
+    ("MoveDown", "Move Backward (Vehicle: Brake)"),
     ("MoveLeft", "Move Left"),
     ("MoveRight", "Move Right"),
-    ("RT", "RT — Fire / Accelerate"),
-    ("LT", "LT — Aim / Brake"),
-    ("A", "A — Sprint / Confirm"),
-    ("B", "B — Reload / Back"),
+    ("RT", "RT — Shoot"),
+    ("LT", "LT — Aim / Interact"),
+    ("A", "A — Run / Confirm"),
+    ("B", "B — Melee / Back"),
     ("X", "X — Jump / Climb"),
-    ("Y", "Y — Enter / Exit Vehicle"),
-    ("LB", "LB — Weapon Wheel"),
+    ("Y", "Y — Interact / Enter-Exit Vehicle"),
+    ("LB", "LB — Holster"),
     ("RB", "RB — Cover"),
-    ("LS", "LS — Stealth / Horn"),
+    ("LS", "LS — Crouch"),
     ("RS", "RS — Look Behind"),
     ("Menu", "Menu — Pause"),
-    ("View", "View — Change Camera"),
-    ("DpadUp", "D-Pad Up — Phone"),
-    ("DpadDown", "D-Pad Down — Character Wheel"),
-    ("DpadLeft", "D-Pad Left"),
-    ("DpadRight", "D-Pad Right — Context / Lights"),
+    ("View", "View — Map"),
+    ("DpadUp", "D-Pad Up — Cellphone"),
+    ("DpadDown", "D-Pad Down — Objective / Minimap"),
+    ("DpadLeft", "D-Pad Left — Radio Controls"),
+    ("DpadRight", "D-Pad Right — Detonate Explosives"),
 ];
 
 #[derive(Debug, Clone)]
@@ -32,7 +32,7 @@ pub struct KeyBindings {
 }
 
 impl KeyBindings {
-    pub fn preset_gtav_azerty() -> Self {
+    pub fn preset_gtavi_azerty() -> Self {
         Self::from_pairs(&[
             ("Sensitivity", "0.135"),
             ("MoveUp", "Z"),
@@ -44,21 +44,21 @@ impl KeyBindings {
             ("A", "Shift, Enter"),
             ("B", "R, Backspace"),
             ("X", "Space"),
-            ("Y", "F"),
+            ("Y", "F, E"),
             ("LB", "Tab"),
             ("RB", "A"),
-            ("LS", "Ctrl, E"),
-            ("RS", "C, Mouse3"),
+            ("LS", "Ctrl"),
+            ("RS", "Mouse3, C"),
             ("Menu", "Esc, P"),
-            ("View", "V"),
+            ("View", "M, V"),
             ("DpadUp", "Up"),
             ("DpadDown", "Down, Alt"),
             ("DpadLeft", "Left"),
-            ("DpadRight", "Right, E"),
+            ("DpadRight", "Right, G"),
         ])
     }
 
-    pub fn preset_gtav_qwerty() -> Self {
+    pub fn preset_gtavi_qwerty() -> Self {
         Self::from_pairs(&[
             ("Sensitivity", "0.135"),
             ("MoveUp", "W"),
@@ -70,17 +70,17 @@ impl KeyBindings {
             ("A", "Shift, Enter"),
             ("B", "R, Backspace"),
             ("X", "Space"),
-            ("Y", "F"),
+            ("Y", "F, E"),
             ("LB", "Tab"),
             ("RB", "Q"),
-            ("LS", "Ctrl, E"),
-            ("RS", "C, Mouse3"),
+            ("LS", "Ctrl"),
+            ("RS", "Mouse3, C"),
             ("Menu", "Esc, P"),
-            ("View", "V"),
+            ("View", "M, V"),
             ("DpadUp", "Up"),
             ("DpadDown", "Down, Alt"),
             ("DpadLeft", "Left"),
-            ("DpadRight", "Right, E"),
+            ("DpadRight", "Right, G"),
         ])
     }
 
@@ -101,7 +101,7 @@ impl KeyBindings {
     }
 
     pub fn load(path: &Path) -> Self {
-        let mut out = Self::preset_gtav_azerty();
+        let mut out = Self::preset_gtavi_azerty();
         let Ok(text) = std::fs::read_to_string(path) else {
             return out;
         };
