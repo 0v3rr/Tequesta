@@ -5180,20 +5180,6 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        // Renderer port 5 (VICTORY_PORT_CBV=1) with renderer
-                        // port 1 (VICTORY_PORT_CONSTANTS=1): the bytes are
-                        // the title's, in place on the card. The slot's twin
-                        // (a raw view of them) serves the shader, which reads
-                        // constant buffers as raw bytes; nothing is copied.
-                        if crate::port_cbv::on()
-                            && let Some(shadow) =
-                                crate::shadow::find(address, u64::from(size))
-                            && shadow.in_place()
-                        {
-                            host.constant_at(index, &shadow.buffer, shadow.gpu(address), size);
-                            crate::port_cbv::in_place(size);
-                            continue;
-                        }
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
