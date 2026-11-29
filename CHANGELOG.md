@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4.2
+
+### Fidelity
+
+- **The decal heap's defragmentation runs again** (`vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, `02384a60fda6f2d0`): the triangle-clip heap's relocation table is computed every time the title asks for it, so face and particle decals stop reading stale offsets. It used to take 11.85 ms of the card a frame and was left out; the current wave64 lowering meets without spinning and the pass is now free - **18.7 fps against 18.0** at 1,000-1,500 draws, same configuration, one ~4 min run each.
+- **The heat haze pass is now a switch, not a removal**: `scattering_transmittance_system:CS_IndirectApplyDiffusionInScattering_HeatHaze` costs about 0.9 fps of that bucket (17.1 measured), so the default leaves it out. `VICTORY_LEAVE_OUT=` (or *Graphics -> Face Relocation & Heat Haze -> ALSO HEAT HAZE*) runs it: it is what removes the motion-vector smearing with DLSS. `BOTH LEFT OUT` restores the old default.
+
+### Stability
+
+- **Command queue `Suspend` / `Resume` answer `S_OK`** instead of `E_NOTIMPL`, so the title's pause path no longer sees a failed suspend (this was in the refreshed 0.1.4.1 assets; it now has a version number of its own, so existing installs receive it).
+
 ## 0.1.4.1
 
 ### Input
