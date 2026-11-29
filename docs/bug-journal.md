@@ -44,6 +44,12 @@
 - **`VICTORY_LEAVE_OUT` is not a translation gap.** `02384a60fda6f2d0` = `vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, `731a39171b568298` = `scattering_transmittance_system:CS_IndirectApplyDiffusionInScattering_HeatHaze`; both emit and both are left out for wrong *output* (faces, heat haze), not for coverage.
 - **Tooling.** `victory run` writes no log file (only `victory play` and the launcher do); set `VICTORY_LOG_FILE` for a run of `run`. `apps/victory/src/translate.rs` panicked on the raw-address family (`index out of bounds`, `usize::MAX - 1`): the traced-resource walk filtered `resource::CODE` but not `resource::MEMORY`, and indexed `p.layout[MEMORY]`. Fixed. The two `victory-nvidia-play-*` logs to hand were from the *installed* runtime, not HEAD: their 4 `no wave32 lowering` entries predate `32ebcdd3`/`b9ecfa76`.
 
+## 2026-11-29 (night), queue Suspend/Resume, release refresh, GPU waits closed
+
+- **Queue `Suspend`/`Resume` (0xb8/0xc0) answer `S_OK`** instead of `E_NOTIMPL`, so the title's pause path is a no-op and not a failed call (`queue.rs`). Verification run: 18.6 fps at 1,344 draws, clean shutdown, no device removed, no suspend warning.
+- **v0.1.4.1 rebuilt and republished** with the three commits after the first tag (`f6ee8fe1` port_cbv revert, `2c3e8e9b` docs, `cec85b7d` queue): the release assets and the tag now match the tree. The delta reaches fresh downloads only (`updater.rs` wants `latest > current`, and the build number stayed 0.1.4.1).
+- **GPU `WriteBufferImmediate` / `ID3D12Fence` waits: no work left to do.** The roadmap's item 4 is already implemented: writes deferred to the flight's end (with `VICTORY_CUT_WRITES` for their position), `WaitValue32/64` recorded per list, cutting lists and holding queue submissions until met, fences including the null-event blocking path, queue `Wait` 0x88 and the async line. In `run-queuefix.log`: zero queue waits, four list cuts (startup), 0.0 waits for memory values per frame; 35 ms of prepare against 4.8 ms of GPU, so a GPU-side write or wait cannot pay at 1,000-1,500 draws. Recorded in `AGENTS.md` §4 so it is not re-opened as a translation gap.
+
 ## 2026-11-29 (later), P2, shadowmask, copies and port 5
 
 - **P2: the ten remaining `sr_denoising` temporal resolve variants translate** through the same `sr_passes` allowlist (`emit/mod.rs`): the census went 212 -> 198 refused. Screen-space reflections are denoised in every mode now, not only the three passes of P1.
