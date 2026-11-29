@@ -469,6 +469,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     }
                                 }
                                 Err(why) => {
+                                    // `VICTORY_SHADERS_LIST=1`: one line per shader
+                                    // that does not translate, by the hash a run's log
+                                    // names it with (`victory shader-info --verbose`
+                                    // gives the same hash a container's name).
+                                    if std::env::var_os("VICTORY_SHADERS_LIST").is_some() {
+                                        println!("{}  {}", hash.to_hex()[..16].to_owned(), why);
+                                    }
                                     let mut failed = lock(&failed);
                                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }
@@ -889,9 +896,11 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
             }
         };
         // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
+        // tables and title memory reached by raw address are no root
+        // parameter either ([`resource::MEMORY`], the structure builder's).
         if let Some(a) = a
             && a.param != resource::CODE
+            && a.param != resource::MEMORY
             && !matches!(
                 p.layout[a.param].root,
                 RootType::ResourceHeap | RootType::SamplerHeap
