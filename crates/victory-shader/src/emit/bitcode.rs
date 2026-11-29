@@ -940,12 +940,12 @@ impl Module {
         let mut inst_id = base;
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for (block_no, b) in layout.iter().map(|&b| &self.blocks[b]).enumerate() {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
+                    assert!(a < inst_id, "forward reference outside a phi: value {a} (id {a}) used by {:?} (id {inst_id}) in block layout #{block_no}", inst.op);
                     u64::from(inst_id - a)
                 };
                 match &inst.op {

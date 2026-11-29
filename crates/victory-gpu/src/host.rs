@@ -11783,6 +11783,12 @@ struct DefragCounter {
     armed: bool,
 }
 
+/// Bytes of the face-relocation counter buffer: the three tallies (`log_defrag_counters`
+/// reads them at exit), then the dwords a translation that cannot use LDS keeps there - the
+/// triangle clip's collectors' wave-base counter and meetings' table (`docs/collect-triangles.md`,
+/// up to 4 + 9 * 113 dwords for a 1024-thread group).
+const DEFRAG_COUNTER_BYTES: u64 = 4096;
+
 static DEFRAG_COUNTER: Mutex<Option<DefragCounter>> = Mutex::new(None);
 
 fn defrag_buffer(
@@ -11792,14 +11798,14 @@ fn defrag_buffer(
     state: D3D12_RESOURCE_STATES,
 ) -> windows::core::Result<ID3D12Resource> {
     let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: a 16-byte buffer. The caller keeps it.
+    // SAFETY: a DEFRAG_COUNTER_BYTES-byte buffer. The caller keeps it.
     unsafe {
         device.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: 16,
+                Width: DEFRAG_COUNTER_BYTES,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -11844,11 +11850,11 @@ pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u6
             D3D12_RESOURCE_STATE_COPY_DEST,
         )
         .ok()?;
-        // SAFETY: the upload mapping covers the 16 bytes just created.
+        // SAFETY: the upload mapping covers the bytes just created.
         unsafe {
             let mut data = std::ptr::null_mut();
             upload.Map(0, None, Some(&mut data)).ok()?;
-            std::ptr::write_bytes(data, 0, 16);
+            std::ptr::write_bytes(data, 0, DEFRAG_COUNTER_BYTES as usize);
             upload.Unmap(0, None);
         }
         let va = unsafe { gpu.GetGPUVirtualAddress() };
@@ -11858,7 +11864,7 @@ pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u6
     if !counter.armed {
         // SAFETY: the list is open and records this before the dispatch that adds.
         unsafe {
-            list.CopyBufferRegion(&counter.gpu, 0, &counter.upload, 0, 16);
+            list.CopyBufferRegion(&counter.gpu, 0, &counter.upload, 0, DEFRAG_COUNTER_BYTES);
             list.ResourceBarrier(&[transition(
                 &counter.gpu,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -11930,7 +11936,7 @@ impl Host {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16);
+            list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, DEFRAG_COUNTER_BYTES);
             list.Close().ok()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;

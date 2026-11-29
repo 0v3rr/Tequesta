@@ -403,12 +403,11 @@ struct Lower<'a> {
     /// flat thread ids (NVIDIA fills 2-D groups from 16 x 2 tiles), so the waves take their
     /// console threads from a counter as with `halves` (fxceless issue #1243, Vice-Tay c125c0c).
     ticket: Option<u32>,
-    /// A program whose own LDS is all of the host group's 32 KiB (the triangle clip's
-    /// collector, groups of 1024 with every dword declared): `wave_base`'s counter is the
-    /// dword at this byte offset of the counter UAV ([`super::shader::SLOT_MEET`]) instead of
-    /// one dword past the program's LDS, which the host does not have. The program zeroes it
-    /// in its entry, as it would zero the LDS one.
-    ticket_uav: Option<u32>,
+    /// The translation's own dwords (the exchange dwords, the wave-base counter, the console
+    /// waves' meeting table) are in the counter UAV instead of LDS, for a program whose own LDS
+    /// is all of the host group's 32 KiB (the triangle clip's collectors: 8192 of 8192). Their
+    /// numbers then start at [`MEET_TABLE_DWORD`] (`docs/collect-triangles.md`).
+    table_uav: bool,
     wave_base: Option<V>,
     /// With `wave_base`: this thread's place among the active lanes of its host wave.
     wave_rank: Option<V>,
@@ -1651,10 +1650,12 @@ pub(super) fn half_meets() -> bool {
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
 
-/// The byte offset of the counter UAV's free dword: the three before it are the meetings'
-/// tallies (meetings, polls, wait atomics), which the face-relocation compute adds to and the
-/// host reads at exit.
-const MEET_TALLY_BYTES: u32 = 12;
+/// The dword of the counter UAV at which the translation's own dwords start when they cannot
+/// live in LDS: past the three tallies (meetings, polls, wait atomics). A program's own LDS may
+/// be the whole 32 KiB a host group has (`CS_CollectTriangles`), and the translation adds the
+/// exchange's dwords, the wave-base counter, and nine dwords per console wave for the
+/// wave-wide form's meetings.
+const MEET_TABLE_DWORD: u32 = 3;
 
 /// 人脸重定位计算产生的会合点数量，整个进程共用一个计数器。
 static MEET_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2217,9 +2218,9 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
         let mut ticket: Option<u32> = None;
-        // the same counter when the program's own LDS is the whole host group's: the byte
-        // offset of that dword in the counter UAV
-        let mut ticket_uav: Option<u32> = None;
+        // the translation's own dwords in the counter UAV (a program whose own LDS is all of
+        // the host group's 32 KiB)
+        let mut table_uav = false;
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
@@ -2237,6 +2238,24 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
+            // A program whose own LDS is all of the host group's 32 KiB (the triangle clip's
+            // collectors declare every dword) keeps the dwords the translation adds - the
+            // exchange's, the wave-base counter, the console waves' meeting table - in the
+            // counter UAV, whose first dwords hold the meetings' tallies and that counter.
+            table_uav = s.lds_dwords >= HOST_LDS_DWORDS;
+            let mut extras = MEET_TABLE_DWORD;
+            // Where the next `n` dwords of the translation's own go, and their first number.
+            let mut place = |lds: &mut u32, n: u32| -> u32 {
+                if table_uav {
+                    let at = extras;
+                    extras += n;
+                    at
+                } else {
+                    let at = *lds;
+                    *lds += n;
+                    at
+                }
+            };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2326,8 +2345,8 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                let at = place(&mut s.lds_dwords, 2 * group.div_ceil(64));
+                                exchange = Some((at, group <= 32, all));
                             }
                         }
                         // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -2341,26 +2360,15 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                halves = Some(place(&mut s.lds_dwords, 1));
                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
                     // a counter per console wave, then two exchange buffers of four dwords each
-                    pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
-                    s.lds_dwords += 9 * pair_waves;
+                    pairs = Some(place(&mut s.lds_dwords, 9 * pair_waves));
                 }
             } else if console_lanes && group > wave && ticket_on() {
                 // The flat id rounded down is not a host wave's base on every host (#1243).
-                // A host group has 32 KiB of LDS, and a program may declare all of it (the
-                // triangle clip's collector: groups of 1024, every dword used): the counter
-                // then lives in the counter UAV, past the three dwords of the meetings'
-                // tallies, which the shader zeroes in its entry as it would the LDS one.
-                if s.lds_dwords + 1 > HOST_LDS_DWORDS {
-                    ticket_uav = Some(MEET_TALLY_BYTES);
-                } else {
-                    ticket = Some(s.lds_dwords);
-                    s.lds_dwords += 1;
-                }
+                ticket = Some(place(&mut s.lds_dwords, 1));
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -2564,7 +2572,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             ticket,
-            ticket_uav,
+            table_uav,
             wave_base: None,
             wave_rank: None,
             pairs,
@@ -3235,6 +3243,17 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         let round_modes = round16::block_entries(p);
+        // The face-relocation path's meetings are LDS dwords of their own: a program that
+        // declares all of the host group's 32 KiB has nowhere for them (the triangle clip's
+        // collectors keep theirs in the counter UAV instead, `table_uav`).
+        if self.table_uav && half_meets() {
+            return Err(unsupported(0, "the meetings of a program whose own LDS is all 32 KiB"));
+        }
+        if self.table_uav {
+            // The handle is made here, in the entry block, before anything reads the table: made
+            // lazily it would sit in the entry with an id past the code that uses it.
+            self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
+        }
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
@@ -5425,25 +5444,16 @@ impl<'a> Lower<'a> {
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves.or(self.ticket);
-        if slot.is_none() && self.ticket_uav.is_none() {
-            return None;
-        }
+        let slot = self.halves.or(self.ticket)?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
-        if let Some(at) = self.ticket_uav {
-            return Some(self.wave_base_uav(at));
-        }
-        let slot = slot.expect("a counter to take from");
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let w = self.s.wave_size.unwrap_or(32);
         let group: u32 = self.s.threads.map_or(w, |t| t.iter().product());
-        let lds = self.s.lds();
         let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
+        self.table_store(e, k, zero);
         if let (Some(first), StageIo::Cs(cs)) = (self.pairs, &self.x.native.io) {
             // the console waves' meeting counters too: thread n zeroes counter n (the last one
             // past them)
@@ -5455,8 +5465,7 @@ impl<'a> Lower<'a> {
             let n = self.s.m.select(e, past, last, flat);
             let first = self.s.m.i32(first);
             let at = self.s.m.bin(e, Bin::Add, first, n);
-            let ptr = self.s.m.element(e, lds, at);
-            self.s.m.store(e, ptr, zero);
+            self.table_store(e, at, zero);
         }
         self.group_sync(e);
         let one = self.s.m.i32(1);
@@ -5470,8 +5479,7 @@ impl<'a> Lower<'a> {
         let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
         let take = self.s.m.select(e, full, kw, high);
         let add = self.s.m.select(e, first, take, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let old = self.table_add(e, k, add);
         let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         let low_mask = self.s.m.i32(0xffff);
         let low = self.s.m.bin(e, Bin::And, found, low_mask);
@@ -5485,74 +5493,77 @@ impl<'a> Lower<'a> {
         Some(base)
     }
 
-    /// [`Self::wave_base`] for a program whose own LDS is the whole host group's 32 KiB (the
-    /// triangle clip's collector, groups of 1024): the counter is the dword at byte `at` of the
-    /// counter UAV (past the three dwords of the meetings' tallies). Every thread stores zero,
-    /// as the LDS counter's threads do, the group meets, each wave's first lane adds what its
-    /// lanes take and the wave takes what it found.
-    ///
-    /// The UAV belongs to the host, one for the process, and a dispatch zeroes its dword in the
-    /// entry: what an earlier dispatch left there does not matter. Dispatches of this program
-    /// that overlapped would take each other's allocations; the title's own UAV barriers keep
-    /// them apart, as they do on the console (they write what a later pass reads).
-    fn wave_base_uav(&mut self, at: u32) -> V {
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let w = self.s.wave_size.unwrap_or(32);
-        let group: u32 = self.s.threads.map_or(w, |t| t.iter().product());
-        let h = match self.meet_uav {
+    /// Whether the translation's own dwords lie in the counter UAV ([`Self::table_uav`]).
+    fn table_in_uav(&self) -> bool {
+        self.table_uav
+    }
+
+    /// The handle of the counter UAV (`SLOT_MEET`), made once in the entry block. Its first
+    /// three dwords are the meetings' tallies, the fourth the wave-base counter, and the
+    /// meeting table follows them when it is not in LDS.
+    fn table_handle(&mut self) -> V {
+        match self.meet_uav {
             Some(h) => h,
             None => {
                 let h = self.s.root_uav_handle(super::shader::SLOT_MEET);
                 self.meet_uav = Some(h);
                 h
             }
-        };
-        let (iu, void) = (self.s.m.undef(i32t), self.s.t.void);
-        let byte = self.s.m.i32(at);
-        let zero = self.s.m.i32(0);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        self.s.op(
-            e,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[h, byte, iu, zero, iu, iu, iu, mask, align],
-        );
-        self.group_sync(e);
-        let one = self.s.m.i32(1);
-        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
-        let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
-        let rank = self.s.op(e, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, sum, unsigned]);
-        let kw = self.s.m.i32(w);
-        let full = self.s.m.cmp(e, pred::EQ, count, kw);
-        let first = self.s.m.cmp(e, pred::EQ, rank, zero);
-        let sixteen = self.s.m.i32(16);
-        let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
-        let take = self.s.m.select(e, full, kw, high);
-        let add = self.s.m.select(e, first, take, zero);
-        // `atomicBinOp.i32` with 0 (add) gives back what the counter held before.
-        let add_op = self.s.m.i32(0);
-        let old = self.s.op(
-            e,
-            "atomicBinOp.i32",
-            Attr::NoUnwind,
-            i32t,
-            78,
-            &[h, add_op, byte, iu, iu, add],
-        );
-        let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
-        let low_mask = self.s.m.i32(0xffff);
-        let low = self.s.m.bin(e, Bin::And, found, low_mask);
-        let past = self.s.m.bin(e, Bin::LShr, found, sixteen);
-        let blocks = self.s.m.i32(group / w * w);
-        let tail = self.s.m.bin(e, Bin::Add, blocks, past);
-        let base = self.s.m.select(e, full, low, tail);
-        self.s.flags |= flags::WAVE_OPS;
-        self.wave_base = Some(base);
-        self.wave_rank = Some(rank);
-        base
+        }
+    }
+
+    /// Dword `at` of the translation's own (an exchange dword, the wave-base counter, a
+    /// meeting counter or exchange buffer): in the counter UAV, or in LDS past the program's
+    /// own.
+    fn table_load(&mut self, block: usize, at: V) -> V {
+        if self.table_in_uav() {
+            let h = self.table_handle();
+            let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+            let two = self.s.m.i32(2);
+            let byte = self.s.m.bin(block, Bin::Shl, at, two);
+            let (iu, one, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+            let r = self.s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, byte, iu, one, align]);
+            let x = self.s.m.extract(block, r, 0);
+            // (in `block`, not where the lowering stands: a meeting loads in its own block)
+            return self.s.m.cast(block, Cast::Bitcast, x, i32t);
+        }
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(block, lds, at);
+        self.s.m.load(block, ptr)
+    }
+
+    /// As [`Self::table_load`]: stores `value` into dword `at`.
+    fn table_store(&mut self, block: usize, at: V, value: V) {
+        if self.table_in_uav() {
+            let h = self.table_handle();
+            let (i32t, void) = (self.s.t.i32, self.s.t.void);
+            let two = self.s.m.i32(2);
+            let byte = self.s.m.bin(block, Bin::Shl, at, two);
+            let iu = self.s.m.undef(i32t);
+            let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+            self.s.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, byte, iu, value, iu, iu, iu, mask, align]);
+            return;
+        }
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(block, lds, at);
+        self.s.m.store(block, ptr, value);
+    }
+
+    /// As [`Self::table_load`]: adds `value` into dword `at` and gives what it held.
+    fn table_add(&mut self, block: usize, at: V, value: V) -> V {
+        if self.table_in_uav() {
+            let h = self.table_handle();
+            let i32t = self.s.t.i32;
+            let two = self.s.m.i32(2);
+            let byte = self.s.m.bin(block, Bin::Shl, at, two);
+            let iu = self.s.m.undef(i32t);
+            // 0 is atomic operation "add"; the op gives back the value it found.
+            let add = self.s.m.i32(0);
+            return self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, iu, iu, value]);
+        }
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(block, lds, at);
+        self.s.m.atomic(block, Rmw::Add, ptr, value)
     }
 
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
@@ -5657,14 +5668,12 @@ impl<'a> Lower<'a> {
             return;
         }
         let index = self.meeting_index();
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(head, lds, index);
         let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
         // (one lane of the host wave counts it in; every lane learns what it found)
         let first = self.s.op(head, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
         self.s.flags |= flags::WAVE_OPS;
         let at = self.begin_guarded(Some(first));
-        let old = self.s.m.atomic(self.cur, Rmw::Add, ptr, one);
+        let old = self.table_add(self.cur, index, one);
         let none = self.s.m.undef(i32t);
         let old = self.end_guarded(at, &[(old, none)])[0];
         let c = self.cur;
@@ -5676,7 +5685,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(c, Term::Br(wait));
         let n = self.s.m.phi(wait, i32t);
         self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        let now = self.s.m.load(wait, ptr);
+        let now = self.table_load(wait, index);
         let now = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
         let short = self.s.m.bin(wait, Bin::Sub, now, target);
         let early = self.s.m.cmp(wait, pred::SLT, short, zero);
@@ -5716,9 +5725,7 @@ impl<'a> Lower<'a> {
     fn exchange_dword(&mut self) -> V {
         let c = self.cur;
         let counter = self.meeting_index();
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(c, lds, counter);
-        let now = self.s.m.load(c, ptr);
+        let now = self.table_load(c, counter);
         let i32t = self.s.t.i32;
         let now = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
         self.s.flags |= flags::WAVE_OPS;
@@ -5755,12 +5762,10 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(c, Bin::LShr, cl, five);
         let half = self.s.m.bin(c, Bin::Shl, half, one);
         let own = self.s.m.bin(c, Bin::Add, at, half);
-        let lds = self.s.lds();
         for (w, &x) in mine.iter().enumerate() {
             let k = self.s.m.i32(w as u32);
             let dword = self.s.m.bin(c, Bin::Add, own, k);
-            let ptr = self.s.m.element(c, lds, dword);
-            self.s.m.store(c, ptr, x);
+            self.table_store(c, dword, x);
         }
         self.meet();
         let c = self.cur;
@@ -5770,8 +5775,7 @@ impl<'a> Lower<'a> {
                 let k = self.s.m.i32(w as u32);
                 let lo = self.s.m.bin(c, Bin::Add, at, k);
                 let hi = self.s.m.bin(c, Bin::Add, lo, two);
-                let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
-                (self.s.m.load(c, p0), self.s.m.load(c, p1))
+                (self.table_load(c, lo), self.table_load(c, hi))
             })
             .collect()
     }
@@ -6045,16 +6049,12 @@ impl<'a> Lower<'a> {
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
+        self.table_store(at, index, mine);
         let at = self.order_waves(at, self.reached_by_group());
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let lo = self.table_load(at, pair);
+        let hi = self.table_load(at, k1);
         // the slots are written again only after every thread read them
         let _at = self.order_waves(at, self.reached_by_group());
         Ok((lo, hi))
