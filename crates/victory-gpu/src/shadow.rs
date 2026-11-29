@@ -626,21 +626,27 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, Arc<Vec<(usize, usize)>>)>);
 
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.note_joined(number, joined(ranges));
+        self.note_joined(number, Arc::new(joined(ranges)));
     }
 
-    /// `ranges` are in order and joined.
-    fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+    /// `ranges` are in order and joined. Held behind an `Arc` so that taking
+    /// them out (`card_dirty`) clones the pointer, not the ranges.
+    fn note_joined(&mut self, number: u64, ranges: Arc<Vec<(usize, usize)>>) {
         if ranges.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                let mut combined = Vec::with_capacity(all.len() + ranges.len());
+                combined.extend_from_slice(all);
+                combined.extend_from_slice(&ranges);
+                *all = Arc::new(joined(combined));
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -679,8 +685,8 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usize)>>)> {
+    let mut out: Vec<(Arc<Shadow>, Arc<Vec<(usize, usize)>>)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
@@ -695,16 +701,17 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+                    sent.note_joined(sent_as, Arc::clone(&ranges));
                 }
                 ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
+            });
+        if let Some(ranges) = ranges
+            && !ranges.is_empty()
+        {
             out.push((shadow, ranges));
         }
     }
