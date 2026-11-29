@@ -197,8 +197,9 @@ pub const SETTINGS_DEFS: &[SettingDef] = &[
         var: "VICTORY_LEAVE_OUT",
         label: "Face Relocation & Heat Haze",
         values: &[
-            ("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"),
-            ("", "RUN (SLOWER, SMEARS)"),
+            ("731a39171b568298", "RELOCATION ON"),
+            ("", "ALSO HEAT HAZE (-5%)"),
+            ("02384a60fda6f2d0,731a39171b568298", "BOTH LEFT OUT"),
         ],
         note: "",
     },

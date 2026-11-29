@@ -210,7 +210,7 @@ pub fn build_launch_env(
         ("VICTORY_AMBIENT_AIR", "1.5"),
         ("VICTORY_AMBIENT_SPECULAR", "1"),
         ("VICTORY_EARLY_DEPTH", "1"),
-        ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+        ("VICTORY_LEAVE_OUT", "731a39171b568298"),
         ("VICTORY_PIPELINE_BOOK", "1"),
         ("VICTORY_PIPELINE_LOWEST", "0"),
         ("VICTORY_PIPELINE_WORKERS", "12"),

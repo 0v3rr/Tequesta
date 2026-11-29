@@ -39,6 +39,8 @@
 
 ### Fidelity
 
+- **The decal heap's defragmentation runs again** (`vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, `02384a60fda6f2d0`): the triangle-clip heap's relocation table is computed, so face and particle decals stop using stale offsets. It was left out when it took 11.85 ms of the card a frame; the current wave64 lowering meets without spinning (`meetings_per_group` 34, `iterations_per_meeting` 1.00) and it measured **18.7 fps against 18.0** at 1,000-1,500 draws (one run each, same config, 2026-11-29), so it is on by default.
+- **The heat haze pass stays opt-in** (`scattering_transmittance_system:CS_IndirectApplyDiffusionInScattering_HeatHaze`, `731a39171b568298`): it measured **17.1 fps against 18.0** in the same bucket, so `VICTORY_LEAVE_OUT=731a39171b568298` (the default) leaves it out and an empty value runs it. It is the pass that removes the DLSS motion-vector smearing.
 - **Ten more temporal resolve variants translate with 32-lane waves**
   (`sr_denoising`: opaque, frame statistics, opaque2, alpha, water, and
   their companions). Screen-space reflections are denoised in every mode,
