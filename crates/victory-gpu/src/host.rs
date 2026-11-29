@@ -799,6 +799,19 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Where the submitting thread's time goes, in a release build, since the last frame-rate
+/// line: the size classes of the title-memory copies of preparing (a copy's cost is mostly its
+/// call: 13,000 a frame for 22 MB is 1.7 KB each), and the copy-back's stages - the pieces
+/// declared, their bytes, the ranges after joining, the bytes that differed, and the
+/// microseconds comparing (on several threads), merging and landing them.
+///
+///     [0..3]  copies under 256 B: count, bytes, us;  [3..6] under 4 KiB;
+///     [6..9]  4 KiB and more;  [9] pieces declared;  [10] bytes declared;
+///     [11] ranges after joining;  [12] bytes written back;  [13] us scanning;
+///     [14] us copying back;  [15] us on the card's own compare;  [16] us merging.
+pub(crate) static COPY_PROFILE: [std::sync::atomic::AtomicU64; 17] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 17];
+
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
@@ -4644,6 +4657,7 @@ fn hand_back(back: &[Declared]) {
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
+        let merging = std::time::Instant::now();
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
             if shadow.carded() {
@@ -4660,17 +4674,30 @@ fn hand_back(back: &[Declared]) {
             }
             work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
         }
-        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let pieces: u64 = back.iter().map(|(_, declared)| declared.len() as u64).sum();
+            let declared: u64 = back
+                .iter()
+                .flat_map(|(_, declared)| declared.iter().map(|(from, to)| (to - from) as u64))
+                .sum();
+            COPY_PROFILE[9].fetch_add(pieces, Relaxed);
+            COPY_PROFILE[10].fetch_add(declared, Relaxed);
+            COPY_PROFILE[11].fetch_add(work.len() as u64, Relaxed);
+            COPY_PROFILE[16].fetch_add(merging.elapsed().as_micros() as u64, Relaxed);
+        }
         let scanning = std::time::Instant::now();
         let found = crate::shadow::find_all(&work);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+        COPY_PROFILE[13].fetch_add(scanning.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let landing = std::time::Instant::now();
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            COPY_PROFILE[12].fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
+        COPY_PROFILE[14].fetch_add(landing.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         for (shadow, declared) in back {
             shadow.copy_back_done(declared);
         }
@@ -6714,7 +6741,9 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
+            let on_card = std::time::Instant::now();
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            COPY_PROFILE[15].fetch_add(on_card.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
@@ -8521,7 +8550,16 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    let started_copy = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // (see [`COPY_PROFILE`]: the size class of each copy, and what it took)
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let class = if len < 256 { 0 } else if len < 4096 { 1 } else { 2 };
+                        COPY_PROFILE[class * 3].fetch_add(1, Relaxed);
+                        COPY_PROFILE[class * 3 + 1].fetch_add(len as u64, Relaxed);
+                        COPY_PROFILE[class * 3 + 2].fetch_add(started_copy.elapsed().as_micros() as u64, Relaxed);
+                    }
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -10284,6 +10322,33 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        {
+            // Where the copies and the copy-back go (`COPY_PROFILE`): a copy's cost is mostly
+            // its call, so the size classes say whether joining them is worth it. Only with
+            // `VICTORY_COPY_PROFILE=1`: the line is for a measurement, not for every run.
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_PROFILE").is_some_and(|v| v == "1"));
+            if on {
+                let p: Vec<f64> = (0..COPY_PROFILE.len())
+                    .map(|i| COPY_PROFILE[i].swap(0, Ordering::Relaxed) as f64 / frames)
+                    .collect();
+                tracing::info!(
+                    "copies per frame of preparing: {:.0} under 256 B ({:.2} MB, {:.1} ms), {:.0} under 4 KiB \
+                     ({:.2} MB, {:.1} ms), {:.0} from 4 KiB ({:.1} MB, {:.1} ms); copy-back per frame: {:.0} \
+                     pieces declared ({:.1} MB), {:.0} ranges after joining, {:.1} MB differed, {:.1} ms \
+                     scanning, {:.1} ms landing, {:.1} ms merging, {:.1} ms on the card's compare",
+                    p[0], p[1] / 1e6, p[2] / 1e3,
+                    p[3], p[4] / 1e6, p[5] / 1e3,
+                    p[6], p[7] / 1e6, p[8] / 1e3,
+                    p[9], p[10] / 1e6, p[11], p[12] / 1e6,
+                    p[13] / 1e3, p[14] / 1e3, p[16] / 1e3, p[15] / 1e3
+                );
+            } else {
+                for counter in &COPY_PROFILE {
+                    counter.store(0, Ordering::Relaxed);
+                }
+            }
+        }
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
