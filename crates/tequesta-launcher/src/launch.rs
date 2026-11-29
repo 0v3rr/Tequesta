@@ -463,6 +463,36 @@ fn parse_shaders_in_cache_count(line: &str) -> Option<usize> {
     num_str.parse::<usize>().ok()
 }
 
+fn parse_pipelines_start(line: &str) -> Option<(usize, usize)> {
+    let clean = strip_ansi_escapes(line);
+    if !clean.contains(" pipelines known") {
+        return None;
+    }
+    if let Some(idx) = clean.find(" to make") {
+        let num_str = clean[..idx].trim().split_whitespace().last()?;
+        if let Ok(total) = num_str.parse::<usize>() {
+            return Some((0, total));
+        }
+    }
+    let idx = clean.find(" pipelines known")?;
+    let total = clean[..idx].trim().split_whitespace().last()?.parse::<usize>().ok()?;
+    Some((0, total))
+}
+
+fn parse_pipelines_progress(line: &str) -> Option<(usize, usize)> {
+    let clean = strip_ansi_escapes(line);
+    let idx = clean.find(" of ")?;
+    let cur = clean[..idx].trim().split_whitespace().last()?.parse::<usize>().ok()?;
+    let after = clean[idx + 4..].trim();
+    let tot_token = after.split(|c: char| c.is_whitespace() || c == ',').next()?;
+    let total = tot_token.parse::<usize>().ok()?;
+    if total > 0 && cur <= total {
+        Some((cur, total))
+    } else {
+        None
+    }
+}
+
 fn strip_ansi_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -547,7 +577,21 @@ fn run_step(
 
     let mut in_pipelines = false;
     let mut skipped = false;
-    for line in line_rx {
+    loop {
+        if in_pipelines && control.is_some_and(|c| c.skip_pipelines.load(Ordering::SeqCst)) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child.id().to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = child.kill();
+            skipped = true;
+            break;
+        }
+        let line = match line_rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            Ok(l) => l,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if let Some(f) = log_file.as_deref_mut() {
             let _ = writeln!(f, "{line}");
         }
@@ -568,11 +612,26 @@ fn run_step(
                 }
             }
         }
-        if in_pipelines && control.is_some_and(|c| c.skip_pipelines.load(Ordering::SeqCst)) {
-            skipped = true;
-            break;
-        }
-        if let Some(n) = parse_shaders_in_cache_count(&line) {
+        if let Some((cur, total)) = parse_pipelines_start(&line) {
+            in_pipelines = true;
+            if let Some(tx) = tx {
+                let _ = tx.send(GameEvent::PreloadProgress {
+                    phase: PreloadPhase::Pipelines,
+                    cur,
+                    total,
+                });
+            }
+        } else if in_pipelines {
+            if let Some((cur, total)) = parse_pipelines_progress(&line) {
+                if let Some(tx) = tx {
+                    let _ = tx.send(GameEvent::PreloadProgress {
+                        phase: PreloadPhase::Pipelines,
+                        cur,
+                        total,
+                    });
+                }
+            }
+        } else if let Some(n) = parse_shaders_in_cache_count(&line) {
             if let Some(tx) = tx {
                 let _ = tx.send(GameEvent::PreloadProgress {
                     phase: PreloadPhase::Shaders,

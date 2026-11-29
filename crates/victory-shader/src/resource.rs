@@ -526,9 +526,84 @@ impl<'a> Tracer<'a> {
                         changed = true;
                     }
                 }
+                let xor_term = |val: Value, o_tbl: &[Option<Term>]| -> Option<Term> {
+                    o_tbl[val.0 as usize].or(Some(Term::Value(val)))
+                };
+                let xor_operands = |inst: &Inst, o_tbl: &[Option<Term>]| -> Option<(Term, Term)> {
+                    if !matches!(inst.name(), "s_xor_b32" | "s_xor_b64") {
+                        return None;
+                    }
+                    let Fields::Sop { src, .. } = &inst.fields else {
+                        return None;
+                    };
+                    let mut terms = Vec::new();
+                    for op in src.iter().take(2) {
+                        match *op {
+                            Operand::Scalar { code: NULL, .. } => terms.push(Term::Const(0)),
+                            Operand::Scalar { code, .. } => {
+                                let v = inst.read(Reg::S(code))?;
+                                terms.push(xor_term(v, o_tbl)?);
+                            }
+                            Operand::Const(c) => terms.push(inline(c).map(Term::Const)?),
+                            Operand::Literal(x) => terms.push(Term::Const(x)),
+                            _ => return None,
+                        }
+                    }
+                    if terms.len() == 2 {
+                        Some((terms[0], terms[1]))
+                    } else {
+                        None
+                    }
+                };
                 for inst in &block.insts {
+                    let inst_xor = xor_operands(inst, &o);
                     for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst, None)) {
+                        let xor_moved = if k < 2 {
+                            inst_xor.and_then(|(l, r)| {
+                                if l == r {
+                                    return Some(Moved::Const(0));
+                                }
+                                let sub_xor = |t: Term| match t {
+                                    Term::Value(sv) => self.def(sv).and_then(|di| xor_operands(di, &o)),
+                                    Term::Const(_) => None,
+                                };
+                                if let Some((sl, sr)) = sub_xor(l) {
+                                    if sl == r {
+                                        return match sr {
+                                            Term::Const(c) => Some(Moved::Const(c)),
+                                            Term::Value(sv) => Some(Moved::Value(sv)),
+                                        };
+                                    }
+                                    if sr == r {
+                                        return match sl {
+                                            Term::Const(c) => Some(Moved::Const(c)),
+                                            Term::Value(sv) => Some(Moved::Value(sv)),
+                                        };
+                                    }
+                                }
+                                if let Some((sl, sr)) = sub_xor(r) {
+                                    if sl == l {
+                                        return match sr {
+                                            Term::Const(c) => Some(Moved::Const(c)),
+                                            Term::Value(sv) => Some(Moved::Value(sv)),
+                                        };
+                                    }
+                                    if sr == l {
+                                        return match sl {
+                                            Term::Const(c) => Some(Moved::Const(c)),
+                                            Term::Value(sv) => Some(Moved::Value(sv)),
+                                        };
+                                    }
+                                }
+                                None
+                            })
+                        } else {
+                            None
+                        };
+                        let new = match copy_source(inst, k)
+                            .or(xor_moved)
+                            .or_else(|| self.restored(inst, None))
+                        {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
                             None => Some(Term::Value(v)),
@@ -1151,7 +1226,7 @@ impl<'a> Tracer<'a> {
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
         // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
-        if !inst.name().contains("format")
+        if (!inst.name().contains("format") || inst.name().starts_with("tbuffer_load_format_"))
             && let Some(raw) = self.made_raw(&words)
         {
             words = raw.to_vec();

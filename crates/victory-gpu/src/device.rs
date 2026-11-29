@@ -356,6 +356,47 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
+fn wrap_fspx_in_dxbc(packet: &[u8], code: &[u8], meta: &[u8]) -> Vec<u8> {
+    let entries: [(u32, &[u8]); 3] = [(0, packet), (6, code), (7, meta)];
+    let fspx_header_len = 16usize;
+    let fspx_table_len = entries.len() * 16;
+    let mut off = fspx_header_len + fspx_table_len;
+    let mut fspx_entries = Vec::with_capacity(fspx_table_len);
+    let mut fspx_payload = Vec::new();
+    for (kind, data) in entries {
+        fspx_entries.extend_from_slice(&kind.to_le_bytes());
+        fspx_entries.extend_from_slice(&(off as u32).to_le_bytes());
+        fspx_entries.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        fspx_entries.extend_from_slice(&0u32.to_le_bytes());
+        fspx_payload.extend_from_slice(data);
+        off += data.len();
+    }
+    let fspx_total = off as u32;
+    let mut fspx = Vec::with_capacity(off);
+    fspx.extend_from_slice(b"FSPX");
+    fspx.extend_from_slice(&1u32.to_le_bytes());
+    fspx.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    fspx.extend_from_slice(&fspx_total.to_le_bytes());
+    fspx.extend_from_slice(&fspx_entries);
+    fspx.extend_from_slice(&fspx_payload);
+
+    let dxbc_header_and_table = 32usize + 4;
+    let part_off = dxbc_header_and_table as u32;
+    let dxbc_total = dxbc_header_and_table + 8 + fspx.len();
+    let mut dxbc = Vec::with_capacity(dxbc_total);
+    dxbc.extend_from_slice(b"DXBC");
+    dxbc.extend_from_slice(&[0u8; 16]);
+    dxbc.extend_from_slice(&1u16.to_le_bytes());
+    dxbc.extend_from_slice(&0u16.to_le_bytes());
+    dxbc.extend_from_slice(&(dxbc_total as u32).to_le_bytes());
+    dxbc.extend_from_slice(&1u32.to_le_bytes());
+    dxbc.extend_from_slice(&part_off.to_le_bytes());
+    dxbc.extend_from_slice(b"ACCC");
+    dxbc.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    dxbc.extend_from_slice(&fspx);
+    dxbc
+}
+
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -388,13 +429,92 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        #[cfg(windows)]
+        let peek32 = |at: usize| -> Option<[u8; 32]> {
+            if at == 0 {
+                return None;
+            }
+            let mut buf = [0u8; 32];
+            let got = crate::host::read_there(at as *const u8, &mut buf);
+            (got > 0).then_some(buf)
+        };
+        #[cfg(not(windows))]
+        let peek32 = |_: usize| None::<[u8; 32]>;
+        let blob5 = description.as_ref().and_then(|w| w.get(5)).and_then(|&p| peek32(p as usize));
+        let blob9 = description.as_ref().and_then(|w| w.get(9)).and_then(|&p| peek32(p as usize));
+        let blob1 = description.as_ref().and_then(|w| w.get(1)).and_then(|&p| peek32(p as usize));
+        let blob3 = description.as_ref().and_then(|w| w.get(3)).and_then(|&p| peek32(p as usize));
+        let blob7 = description.as_ref().and_then(|w| w.get(7)).and_then(|&p| peek32(p as usize));
+        let code_len = description.as_ref().and_then(|w| w.get(6)).copied();
+        let meta_len = description.as_ref().and_then(|w| w.get(8)).copied();
+        let tail7 = description.as_ref().and_then(|w| {
+            let p7 = *w.get(7)? as usize;
+            let l7 = *w.get(8)? as usize;
+            if p7 == 0 || l7 < 32 { return None; }
+            peek32(p7 + l7 - 32)
+        });
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
+            blob5 = format_args!("{blob5:02x?}"),
+            blob9 = format_args!("{blob9:02x?}"),
+            blob1 = format_args!("{blob1:02x?}"),
+            blob3 = format_args!("{blob3:02x?}"),
+            blob7 = format_args!("{blob7:02x?}"),
+            code_len = format_args!("{code_len:x?}"),
+            meta_len = format_args!("{meta_len:x?}"),
+            tail7 = format_args!("{tail7:02x?}"),
+
+
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
+        #[cfg(windows)]
+        if SLOT == 0x218 {
+            if let Some(w) = description.as_ref() {
+                let p1 = *w.get(1).unwrap_or(&0) as usize;
+                let l1 = *w.get(2).unwrap_or(&0) as usize;
+                let p5 = *w.get(5).unwrap_or(&0) as usize;
+                let l5 = *w.get(6).unwrap_or(&0) as usize;
+                let p7 = *w.get(7).unwrap_or(&0) as usize;
+                let l7 = *w.get(8).unwrap_or(&0) as usize;
+                if p1 != 0 && p5 != 0 && p7 != 0 && l1 >= 0x1c && l7 >= 0x18 && l5 > 0 {
+                    let mut packet = vec![0u8; l1];
+                    let mut code_raw = vec![0u8; l5];
+                    let mut meta = vec![0u8; l7];
+                    if crate::host::read_into(p1 as *const u8, &mut packet)
+                        && crate::host::read_into(p5 as *const u8, &mut code_raw)
+                        && crate::host::read_into(p7 as *const u8, &mut meta)
+                    {
+                        let code_dwords = u32::from_le_bytes(meta[8..12].try_into().unwrap_or([0; 4])) as usize;
+                        let code_bytes_len = code_dwords.saturating_mul(4).min(code_raw.len());
+                        let dxbc = wrap_fspx_in_dxbc(&packet, &code_raw[..code_bytes_len], &meta);
+                        let sh = crate::pipeline::shader("compute", &dxbc);
+                        let ok = sh.translated().is_some();
+                        if calls <= 4 || calls.is_power_of_two() || !ok {
+                            let recs: Vec<[u8; 24]> = meta.get(0x18..)
+                                .unwrap_or(&[])
+                                .as_chunks::<32>()
+                                .0
+                                .iter()
+                                .filter(|r| r[0] == 0x41)
+                                
+                                .map(|r| {
+                                    let mut out = [0u8; 24];
+                                    out.copy_from_slice(&r[..24]);
+                                    out
+                                })
+                                .collect();
+                            tracing::info!(slot = format_args!("{SLOT:#x}"), calls, hash = %sh.hash, code_bytes_len, translated = ok, ?recs, "fspx probe");
+                        }
+                        if ok {
+                            return crate::pipeline::hand_out(vec![sh], None, _iid, out);
+                        }
+                    }
+                }
+            }
+        }
     }
     E_NOTIMPL
 }
