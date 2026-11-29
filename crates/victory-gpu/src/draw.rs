@@ -5166,6 +5166,15 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // Renderer port 5 (VICTORY_PORT_CBV=1): the slot's raw
+                        // twin (a raw view of the title's bytes in place) serves
+                        // the shader, which reads constant buffers as raw bytes.
+                        // No copy at submission.
+                        if crate::port_cbv::on() && crate::port_cbv::raw_ok(address) {
+                            host.make_at(index, &View::Constant(address, size));
+                            crate::port_cbv::in_place(size);
+                            continue;
+                        }
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
@@ -5177,6 +5186,9 @@ impl State {
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
+                        if crate::port_cbv::on() {
+                            crate::port_cbv::copied(true);
+                        }
                     }
                     Some(view) => {
                         host.make_at(index, &view);
