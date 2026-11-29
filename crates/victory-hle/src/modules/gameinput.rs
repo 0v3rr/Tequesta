@@ -279,6 +279,14 @@ fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
+/// Whether the keyboard is a device of the title's (on by default). With
+/// `VICTORY_KEYBOARD=0` the keyboard is not a device, no key binds are read
+/// and the keyboard feeds no stand-in pad: gamepad only, and the pad's slots
+/// are read as they are.
+fn keyboard() -> bool {
+    std::env::var_os("VICTORY_KEYBOARD").is_none_or(|v| v != "0")
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -557,7 +565,7 @@ impl Hub {
             let mouse_pad = source.mouse_pad(self.one_pad || pads.iter().all(Option::is_none));
             (pads, keys, mouse, mouse_pad)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse, mouse_pad);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse, mouse_pad, keyboard());
         self.deliver(events);
     }
 
@@ -605,23 +613,27 @@ impl State {
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
         mouse_pad: PadState,
+        keyboard: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // A keyboard that is off is no device, and feeds no stand-in pad.
+        let keys = if keyboard { keys } else { Vec::new() };
+        let stand_in = if keyboard { fallback(&keys) } else { PadState::default() };
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), mouse_pad), merged);
+            let pad = pads.into_iter().flatten().fold(merged(stand_in, mouse_pad), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(devices, KEYBOARD, keyboard.then_some(Value::Keys(keys)), now, &mut events);
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), mouse_pad)));
+        let fallback = (!any_pad && keyboard).then(|| Value::Pad(merged(stand_in, mouse_pad)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, keyboard.then_some(Value::Keys(keys)), now, &mut events);
         events
     }
 
@@ -1376,9 +1388,10 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if super::mnk::enabled() {
-                return None;
-            }
+            // Custom key bindings (`VICTORY_MNK`) used to turn XInput off
+            // here, which dropped every real pad: a keyboard mode is no
+            // reason to ignore a gamepad. The keyboard's stand-in pad is
+            // merged in `poll` whichever the binds do.
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }

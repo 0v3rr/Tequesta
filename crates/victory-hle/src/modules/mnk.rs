@@ -143,6 +143,10 @@ fn config() -> Option<Arc<Bindings>> {
 }
 
 pub(crate) fn enabled() -> bool {
+    // A keyboard turned off reads no binds (`VICTORY_KEYBOARD=0`, gamepad only).
+    if std::env::var_os("VICTORY_KEYBOARD").is_some_and(|v| v == "0") {
+        return false;
+    }
     config().is_some()
 }
 

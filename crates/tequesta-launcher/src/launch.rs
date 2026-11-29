@@ -350,7 +350,12 @@ pub fn build_launch_env(
     );
     env.insert(FG_TYPE_VAR.to_owned(), fg_type.to_owned());
     env.insert(FPS_VAR.to_owned(), fps_wanted.to_string());
-    if bindings_file.is_file() {
+    // Only when CUSTOM KEY BINDINGS is ON (`VICTORY_MNK=1`) and the keyboard
+    // is a device (`VICTORY_KEYBOARD=0`: gamepad only, no binds): passing the
+    // file otherwise made the runtime read keyboard binds and (before the
+    // XInput fix) drop the pads.
+    let keyboard_on = settings.get("VICTORY_KEYBOARD") != "0";
+    if settings.get("VICTORY_MNK") == "1" && keyboard_on && bindings_file.is_file() {
         env.insert(
             "VICTORY_MNK_BINDINGS".to_owned(),
             bindings_file.to_string_lossy().into_owned(),
