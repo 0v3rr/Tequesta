@@ -1,0 +1,26 @@
+[package]
+name = "tequesta-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "Tequesta"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+ureq = { version = "2.12", features = ["json"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+serde = { workspace = true }
+serde_json = "1"
+toml = { workspace = true }
+anyhow = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+

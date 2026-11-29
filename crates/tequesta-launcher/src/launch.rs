@@ -1,0 +1,465 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+
+use crate::config::{
+    CONSOLE_VAR, DLSS_VAR, FG_TYPE_VAR, FPS_VAR, FRAMEGEN_VAR, PRESET_VAR, S_RES_VAR,
+    VictorySettings, X_RES_VAR,
+};
+use crate::deps::DepsStatus;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub enum GameEvent {
+    Started { log_path: PathBuf },
+    LogLine(String),
+    Exited(Result<i32, String>),
+}
+
+/// Terminates any lingering `victory.exe` or `tequesta-runtime.exe` processes.
+pub fn kill_ghost_runtimes() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    let mut killed = 0usize;
+    let my_pid = std::process::id();
+
+    // SAFETY: Win32 Toolhelp snapshot with valid struct size.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    // SAFETY: `entry` is initialized with `dwSize`.
+    let mut has_next = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while has_next {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        let lower = name.to_ascii_lowercase();
+        if entry.th32ProcessID != my_pid
+            && (lower == "victory.exe" || lower == "tequesta-runtime.exe")
+        {
+            // SAFETY: terminating target process handle and closing it immediately.
+            let proc_handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID) };
+            if !proc_handle.is_null() {
+                let ok = unsafe { TerminateProcess(proc_handle, 1) };
+                if ok != 0 {
+                    killed += 1;
+                }
+                unsafe { CloseHandle(proc_handle) };
+            }
+        }
+        // SAFETY: `entry` remains valid for iteration.
+        has_next = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: snapshot is a valid handle.
+    unsafe { CloseHandle(snapshot) };
+    killed
+}
+
+/// Resolves the runtime executable (`tequesta-runtime.exe` beside launcher, or dev `target/<profile>/victory.exe`).
+pub fn resolve_runtime_exe(
+    exe_dir: &Path,
+    repo_dir: Option<&Path>,
+    build_profile: &str,
+) -> Option<PathBuf> {
+    let release_runtime = exe_dir.join("tequesta-runtime.exe");
+    if release_runtime.is_file() {
+        return Some(release_runtime);
+    }
+    if let Some(repo) = repo_dir {
+        let profile = if build_profile == "diag" {
+            "diag"
+        } else {
+            "release"
+        };
+        let dev_victory = repo.join("target").join(profile).join("victory.exe");
+        if dev_victory.is_file() {
+            return Some(dev_victory);
+        }
+    }
+    let fallback_victory = exe_dir.join("victory.exe");
+    fallback_victory.is_file().then_some(fallback_victory)
+}
+
+/// Builds the full `VICTORY_*` environment matching `scripts/play-foxhound.ps1`.
+pub fn build_launch_env(
+    settings: &VictorySettings,
+    deps: &DepsStatus,
+    settings_file: &Path,
+    launcher_exe: &Path,
+) -> (String, BTreeMap<String, String>) {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let baseline = [
+        ("VICTORY_THIN", "1"),
+        ("VICTORY_JOIN_PARTS", "8"),
+        ("VICTORY_RELAY", "2"),
+        ("VICTORY_RELAY_COPY", "1"),
+        ("VICTORY_WIDE_BACK", "1"),
+        ("VICTORY_CARD_REHASH_RUNS", "1"),
+        ("VICTORY_JOIN_COPIES", "1"),
+        ("VICTORY_CARD_STEPS", "2"),
+        ("VICTORY_CARD_AWAKE", "1"),
+        ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+        ("VICTORY_INDIRECT_WINDOW", "1"),
+        ("VICTORY_INDIRECT_BATCH", "2"),
+        ("VICTORY_UPLOAD_AHEAD", "1"),
+        ("VICTORY_SHOW_AFTER", "1"),
+        ("VICTORY_MAP_THREADS", "1"),
+        ("VICTORY_WC_NO_BACK", "1"),
+        ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+        ("VICTORY_SOFT_VIEWS", "copies"),
+        ("VICTORY_TEXTURE_POOL", "1"),
+        ("VICTORY_RIPE_BLOCKS", "0"),
+        ("VICTORY_TEXTURE_NO_WAIT", "1"),
+        ("VICTORY_TEXTURE_CATCHUP", "0"),
+        ("VICTORY_TEXTURE_STAGE_MS", "32"),
+        ("VICTORY_LEVELS_ON_DEMAND", "0"),
+        ("VICTORY_PRELUDE_UPLOADS", "1"),
+        ("VICTORY_SHOW_NEW_LATER", "1"),
+        ("VICTORY_POOL_SMALL", "0"),
+        ("VICTORY_TABLED_REREAD", "1"),
+        ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
+        ("VICTORY_HEAP_SYNC_FIRST", "1"),
+        ("VICTORY_SYNC_IN_PLACE", "1"),
+        ("VICTORY_SPANS_QUICK", "1"),
+        ("VICTORY_SYNC_FINE", "1"),
+        ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+        ("VICTORY_AMBIENT", "0.8"),
+        ("VICTORY_AMBIENT_AIR", "1.5"),
+        ("VICTORY_AMBIENT_SPECULAR", "1"),
+        ("VICTORY_EARLY_DEPTH", "1"),
+        ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+        ("VICTORY_PIPELINE_BOOK", "1"),
+        ("VICTORY_PIPELINE_LOWEST", "0"),
+        ("VICTORY_PIPELINE_WORKERS", "12"),
+        ("VICTORY_PIPELINE_SLOW", "0"),
+        ("VICTORY_SLOT_EVICT", "1"),
+        ("VICTORY_ALLOCATOR_TRIM", "1"),
+        ("VICTORY_BUDGET_PACK", "1"),
+    ];
+    for (k, v) in baseline {
+        env.insert(k.to_owned(), v.to_owned());
+    }
+
+    let console = match settings.get(CONSOLE_VAR) {
+        "series-s" => "series-s".to_owned(),
+        _ => "series-x".to_owned(),
+    };
+    let res = match settings.get(X_RES_VAR) {
+        "1080to1440" => "1080to1440",
+        "4k" => "4k",
+        _ => "1440",
+    };
+    let s_res = match settings.get(S_RES_VAR) {
+        "1080" | "720" | "626" | "540" | "360" => settings.get(S_RES_VAR),
+        _ => "540",
+    };
+    let dlss = match settings.get(DLSS_VAR) {
+        "off" | "dlaa" | "quality" | "balanced" | "performance" | "ultraperformance" => {
+            settings.get(DLSS_VAR)
+        }
+        _ => "quality",
+    };
+    let fg_x: u32 = settings
+        .get(FRAMEGEN_VAR)
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| (2..=6).contains(&n))
+        .unwrap_or(0);
+    let fg_enabled = fg_x >= 2;
+    let fg_type = match settings.get(FG_TYPE_VAR) {
+        "dlss" | "fsr" => settings.get(FG_TYPE_VAR),
+        _ => "auto",
+    };
+    let fps_wanted: u32 = settings
+        .get(FPS_VAR)
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| (1..=1000).contains(&n))
+        .unwrap_or(1000);
+
+    if console == "series-x" {
+        if res == "1440" {
+            env.insert("VICTORY_NATIVE_1440P".to_owned(), "1".to_owned());
+        } else if res == "1080to1440" {
+            env.insert("VICTORY_RENDER_1080P".to_owned(), "1".to_owned());
+        }
+    }
+
+    if dlss != "off"
+        && let Some(sl_dir) = &deps.streamline_dir
+    {
+        env.insert("VICTORY_DLSS".to_owned(), "1".to_owned());
+        env.insert("VICTORY_DLSS_MODE".to_owned(), dlss.to_owned());
+        env.insert(
+            "VICTORY_STREAMLINE_DIR".to_owned(),
+            sl_dir.to_string_lossy().into_owned(),
+        );
+        if fg_enabled {
+            env.insert("VICTORY_FRAMEGEN".to_owned(), "1".to_owned());
+            env.insert("VICTORY_FRAMEGEN_X".to_owned(), fg_x.to_string());
+            env.insert(
+                "VICTORY_TEXTURE_ROOM_PERCENT".to_owned(),
+                if fg_x > 2 { "74" } else { "80" }.to_owned(),
+            );
+        }
+    }
+
+    if fg_type != "dlss"
+        && fg_enabled
+        && let Some(fx_dir) = &deps.fidelityfx_dir
+    {
+        env.insert("VICTORY_FSR_FRAMEGEN".to_owned(), "1".to_owned());
+        env.insert(
+            "VICTORY_FIDELITYFX_DIR".to_owned(),
+            fx_dir.to_string_lossy().into_owned(),
+        );
+        if fg_type == "fsr" {
+            env.remove("VICTORY_FRAMEGEN");
+        }
+        env.entry("VICTORY_FRAMEGEN_X".to_owned())
+            .or_insert_with(|| fg_x.to_string());
+        env.entry("VICTORY_TEXTURE_ROOM_PERCENT".to_owned())
+            .or_insert_with(|| "80".to_owned());
+    }
+
+    if fps_wanted >= 1000 {
+        env.insert("VICTORY_FRAME_INTERVAL_MS".to_owned(), "0".to_owned());
+        env.insert("VICTORY_TITLE_FPS".to_owned(), "59".to_owned());
+    } else {
+        let interval = format!("{:.3}", 1000.0 / f64::from(fps_wanted));
+        env.insert("VICTORY_FRAME_INTERVAL_MS".to_owned(), interval);
+    }
+
+    for (k, v) in &settings.values {
+        if k.starts_with("VICTORY_MENU_") {
+            continue;
+        }
+        if v.is_empty() {
+            env.remove(k);
+        } else {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+
+    env.insert(PRESET_VAR.to_owned(), settings.get(PRESET_VAR).to_owned());
+    env.insert(CONSOLE_VAR.to_owned(), console.clone());
+    env.insert(X_RES_VAR.to_owned(), res.to_owned());
+    env.insert(S_RES_VAR.to_owned(), s_res.to_owned());
+    env.insert(
+        DLSS_VAR.to_owned(),
+        if env.get("VICTORY_DLSS").is_some_and(|v| v == "1") {
+            dlss.to_owned()
+        } else {
+            "off".to_owned()
+        },
+    );
+    let fg_active = env.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+        || env.get("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v == "1");
+    env.insert(
+        FRAMEGEN_VAR.to_owned(),
+        if fg_active {
+            env.get("VICTORY_FRAMEGEN_X")
+                .cloned()
+                .unwrap_or_else(|| fg_x.to_string())
+        } else {
+            "0".to_owned()
+        },
+    );
+    env.insert(FG_TYPE_VAR.to_owned(), fg_type.to_owned());
+    env.insert(FPS_VAR.to_owned(), fps_wanted.to_string());
+    env.insert(
+        "VICTORY_MENU_FILE".to_owned(),
+        settings_file.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "VICTORY_MENU_PLAY".to_owned(),
+        launcher_exe.to_string_lossy().into_owned(),
+    );
+    env.insert("VICTORY_MENU_ARGS".to_owned(), "--auto-launch".to_owned());
+
+    (console, env)
+}
+
+pub fn spawn_runtime(
+    runtime_exe: PathBuf,
+    game_exe: PathBuf,
+    work_dir: PathBuf,
+    console: String,
+    env_vars: BTreeMap<String, String>,
+    preload: bool,
+    tx: Option<mpsc::Sender<GameEvent>>,
+) -> std::thread::JoinHandle<i32> {
+    std::thread::spawn(move || {
+        kill_ghost_runtimes();
+
+        let log_path = make_log_path();
+        if let Some(tx) = &tx {
+            let _ = tx.send(GameEvent::Started {
+                log_path: log_path.clone(),
+            });
+        }
+
+        let mut log_file = std::fs::File::create(&log_path).ok();
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(
+                f,
+                "# console={console} preload={preload} runtime={}",
+                runtime_exe.display()
+            );
+        }
+
+        if preload {
+            let game_dir = game_exe
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            if let Some(tx) = &tx {
+                let _ = tx.send(GameEvent::LogLine(
+                    "Preloading shaders before starting game...".to_owned(),
+                ));
+            }
+            let _ = run_step(
+                &runtime_exe,
+                &[
+                    "preload",
+                    &game_dir.to_string_lossy(),
+                ],
+                &work_dir,
+                &env_vars,
+                log_file.as_mut(),
+                tx.as_ref(),
+            );
+        }
+
+        let code = run_step(
+            &runtime_exe,
+            &[
+                "run",
+                &game_exe.to_string_lossy(),
+                "--console",
+                &console,
+                "--execute",
+            ],
+            &work_dir,
+            &env_vars,
+            log_file.as_mut(),
+            tx.as_ref(),
+        );
+
+        match code {
+            Ok(c) => {
+                if let Some(tx) = &tx {
+                    let _ = tx.send(GameEvent::Exited(Ok(c)));
+                }
+                c
+            }
+            Err(e) => {
+                if let Some(tx) = &tx {
+                    let _ = tx.send(GameEvent::Exited(Err(e)));
+                }
+                1
+            }
+        }
+    })
+}
+
+fn run_step(
+    runtime_exe: &Path,
+    args: &[&str],
+    work_dir: &Path,
+    env_vars: &BTreeMap<String, String>,
+    mut log_file: Option<&mut std::fs::File>,
+    tx: Option<&mpsc::Sender<GameEvent>>,
+) -> Result<i32, String> {
+    let mut cmd = Command::new(runtime_exe);
+    cmd.args(args)
+        .current_dir(work_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let keep = [
+        "VICTORY_CONFIG",
+        "VICTORY_GAME_DIR",
+        "VICTORY_CACHE_DIR",
+        "VICTORY_DATA_DIR",
+        "VICTORY_STREAMLINE_DIR",
+        "VICTORY_FIDELITYFX_DIR",
+    ];
+    for (k, _) in std::env::vars() {
+        if k.starts_with("VICTORY_") && !keep.contains(&k.as_str()) {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start {}: {e}", runtime_exe.display()))?;
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = line_tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx_out.send(line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx_err = line_tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx_err.send(line);
+            }
+        });
+    }
+    drop(line_tx);
+
+    for line in line_rx {
+        if let Some(f) = log_file.as_deref_mut() {
+            let _ = writeln!(f, "{line}");
+        }
+        if let Some(tx) = tx {
+            let _ = tx.send(GameEvent::LogLine(line));
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for runtime: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn make_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let logs = base.join("victory").join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    logs.join(format!("tequesta-{secs}.log"))
+}
+

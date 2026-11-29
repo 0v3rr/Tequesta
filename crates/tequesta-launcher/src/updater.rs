@@ -1,0 +1,357 @@
+use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+
+use serde_json::Value;
+
+use crate::deps::{DownloadEvent, download_to_file};
+use crate::launch::kill_ghost_runtimes;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DEFAULT_GITHUB_REPO: &str = "0v3rr/Tequesta";
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub asset_size: Option<u64>,
+    pub is_newer: bool,
+}
+
+pub enum UpdateEvent {
+    Checked(Result<ReleaseInfo, String>),
+    Progress { label: String, downloaded: u64, total: Option<u64> },
+    Log(String),
+    Finished(Result<String, String>),
+}
+
+/// Detects a Git/Cargo repo root from explicit config, current dir, or exe ancestors.
+pub fn detect_repo_dir(configured: &str, exe_dir: &Path) -> Option<PathBuf> {
+    let is_repo = |p: &Path| p.join("Cargo.toml").is_file() && p.join(".git").exists();
+    if !configured.trim().is_empty() {
+        let p = PathBuf::from(configured.trim());
+        if is_repo(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if is_repo(&cwd) {
+            return Some(cwd);
+        }
+    }
+    for anc in exe_dir.ancestors().take(5) {
+        if is_repo(anc) {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Resolves `owner/repo` from `TEQUESTA_GITHUB_REPO`, `git remote get-url origin`, or default.
+pub fn resolve_github_repo(repo_dir: Option<&Path>) -> String {
+    if let Ok(v) = std::env::var("TEQUESTA_GITHUB_REPO") {
+        if !v.trim().is_empty() {
+            return v.trim().to_owned();
+        }
+    }
+    if let Some(dir) = repo_dir {
+        if let Ok(out) = Command::new("git")
+            .args(["remote", "get-url", "origin"])
+            .current_dir(dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if let Some(slug) = parse_github_slug(&raw) {
+                    return slug;
+                }
+            }
+        }
+    }
+    DEFAULT_GITHUB_REPO.to_owned()
+}
+
+fn parse_github_slug(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        return Some(rest.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        return Some(rest.to_owned());
+    }
+    None
+}
+
+fn parse_ver(s: &str) -> (u32, u32, u32) {
+    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').map(|p| {
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+pub fn spawn_check_release(repo_slug: String, tx: mpsc::Sender<UpdateEvent>) {
+    std::thread::spawn(move || {
+        let res = check_release_inner(&repo_slug);
+        let _ = tx.send(UpdateEvent::Checked(res));
+    });
+}
+
+fn check_release_inner(repo_slug: &str) -> Result<ReleaseInfo, String> {
+    let api = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
+    let resp = ureq::get(&api)
+        .set("User-Agent", "Tequesta-Launcher")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("GitHub API error ({repo_slug}): {e}"))?;
+    let val: Value = resp
+        .into_json()
+        .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "No tag_name in latest release.".to_owned())?
+        .to_owned();
+
+    let assets = val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "No assets in latest release.".to_owned())?;
+
+    let mut chosen: Option<(String, String, Option<u64>)> = None;
+    for a in assets {
+        let Some(name) = a.get("name").and_then(|v| v.as_str()) else { continue };
+        if !name.to_ascii_lowercase().ends_with(".zip") {
+            continue;
+        }
+        let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else { continue };
+        let size = a.get("size").and_then(|v| v.as_u64());
+        chosen = Some((url.to_owned(), name.to_owned(), size));
+        if name.to_ascii_lowercase().contains("win64") {
+            break;
+        }
+    }
+
+    let (download_url, asset_name, asset_size) =
+        chosen.ok_or_else(|| "No .zip release asset found.".to_owned())?;
+    let current = parse_ver(env!("CARGO_PKG_VERSION"));
+    let latest = parse_ver(&tag);
+
+    Ok(ReleaseInfo {
+        tag,
+        download_url,
+        asset_name,
+        asset_size,
+        is_newer: latest > current,
+    })
+}
+
+pub fn spawn_apply_binary_update(
+    info: ReleaseInfo,
+    exe_path: PathBuf,
+    tx: mpsc::Sender<UpdateEvent>,
+) {
+    std::thread::spawn(move || {
+        let res = apply_binary_update_inner(&info, &exe_path, &tx);
+        let _ = tx.send(UpdateEvent::Finished(res));
+    });
+}
+
+fn apply_binary_update_inner(
+    info: &ReleaseInfo,
+    exe_path: &Path,
+    tx: &mpsc::Sender<UpdateEvent>,
+) -> Result<String, String> {
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| "Cannot determine launcher directory.".to_owned())?;
+    let _ = tx.send(UpdateEvent::Log(format!("Downloading {}...", info.asset_name)));
+
+    let tmp_zip = std::env::temp_dir().join("tequesta-release-update.zip");
+    let (dl_tx, dl_rx) = mpsc::channel::<DownloadEvent>();
+    let url = info.download_url.clone();
+    let label = info.asset_name.clone();
+    let size = info.asset_size;
+    let zip_clone = tmp_zip.clone();
+
+    let handle = std::thread::spawn(move || download_to_file(&url, &label, size, &zip_clone, &dl_tx));
+    for ev in dl_rx {
+        if let DownloadEvent::Progress { label, downloaded, total } = ev {
+            let _ = tx.send(UpdateEvent::Progress { label, downloaded, total });
+        }
+    }
+    handle
+        .join()
+        .map_err(|_| "Download thread panicked.".to_owned())??;
+
+    kill_ghost_runtimes();
+    let _ = tx.send(UpdateEvent::Log("Extracting update...".to_owned()));
+
+    let file = std::fs::File::open(&tmp_zip).map_err(|e| format!("Open zip failed: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid release zip: {e}"))?;
+
+    let mut replaced_self = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("Zip error: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        let Some(fname) = Path::new(&norm).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        let target = if lower == "tequesta.exe" {
+            let old = exe_dir.join("Tequesta.exe.old");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(exe_path, &old)
+                .map_err(|e| format!("Failed to stage Tequesta.exe.old: {e}"))?;
+            replaced_self = true;
+            exe_dir.join("Tequesta.exe")
+        } else if lower == "tequesta-runtime.exe" || lower == "license" {
+            exe_dir.join(fname)
+        } else {
+            continue;
+        };
+
+        let mut out = std::fs::File::create(&target)
+            .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("Failed extracting {}: {e}", target.display()))?;
+        let _ = tx.send(UpdateEvent::Log(format!("Updated {fname}")));
+    }
+    let _ = std::fs::remove_file(&tmp_zip);
+
+    if replaced_self {
+        let new_exe = exe_dir.join("Tequesta.exe");
+        let _ = Command::new(&new_exe).current_dir(exe_dir).spawn();
+        std::process::exit(0);
+    }
+    Ok(format!("Updated to {} successfully.", info.tag))
+}
+
+#[derive(Clone, Copy)]
+pub enum DevBuildAction {
+    PullAndRebuildRuntime,
+    RebuildRuntimeOnly,
+    RebuildLauncher,
+}
+
+pub fn spawn_dev_action(
+    repo_dir: PathBuf,
+    action: DevBuildAction,
+    tx: mpsc::Sender<UpdateEvent>,
+) {
+    std::thread::spawn(move || {
+        let res = run_dev_action(&repo_dir, action, &tx);
+        let _ = tx.send(UpdateEvent::Finished(res));
+    });
+}
+
+fn run_dev_action(
+    repo_dir: &Path,
+    action: DevBuildAction,
+    tx: &mpsc::Sender<UpdateEvent>,
+) -> Result<String, String> {
+    let killed = kill_ghost_runtimes();
+    if killed > 0 {
+        let _ = tx.send(UpdateEvent::Log(format!(
+            "Stopped {killed} active runtime process(es)."
+        )));
+    }
+
+    match action {
+        DevBuildAction::PullAndRebuildRuntime => {
+            stream_cmd("git", &["pull"], repo_dir, tx)?;
+            stream_cmd(
+                "cargo",
+                &["build", "--release", "--locked", "-p", "victory"],
+                repo_dir,
+                tx,
+            )?;
+            Ok("Git pull + runtime release build succeeded.".to_owned())
+        }
+        DevBuildAction::RebuildRuntimeOnly => {
+            stream_cmd(
+                "cargo",
+                &["build", "--release", "--locked", "-p", "victory"],
+                repo_dir,
+                tx,
+            )?;
+            Ok("Runtime release build succeeded.".to_owned())
+        }
+        DevBuildAction::RebuildLauncher => {
+            stream_cmd(
+                "cargo",
+                &["build", "--release", "-p", "tequesta-launcher"],
+                repo_dir,
+                tx,
+            )?;
+            Ok("Launcher release build succeeded.".to_owned())
+        }
+    }
+}
+
+fn stream_cmd(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    tx: &mpsc::Sender<UpdateEvent>,
+) -> Result<(), String> {
+    let _ = tx.send(UpdateEvent::Log(format!("> {program} {}", args.join(" "))));
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to start {program}: {e}"))?;
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        let t = line_tx.clone();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = t.send(l);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let t = line_tx.clone();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = t.send(l);
+            }
+        });
+    }
+    drop(line_tx);
+
+    for line in line_rx {
+        let _ = tx.send(UpdateEvent::Log(line));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for {program}: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "{program} exited with code {}",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
+}
