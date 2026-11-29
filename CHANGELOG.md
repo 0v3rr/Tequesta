@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed
+
+- **The launcher offers updates again.** It read versions as three numbers, so `0.1.4.1` and `0.1.4.2` were both `0.1.4`: every release looked like the one already running and *Check Updates* said nothing. Versions are now read as four numbers (`0.1.4.2 > 0.1.4.1`), with a test. This release is numbered **0.1.5** rather than `0.1.4.3` on purpose: the launchers already installed carry the three-number reader, and they can only see a release whose *third* number grew.
+- **Mouse and keyboard no longer depend on the launcher passing `bindings.ini`.** The runtime looks for the file itself when `VICTORY_MNK=1` (beside the runtime, then under `%LOCALAPPDATA%\victory`) if the launcher passed none, which is what made F4 vehicle mode and the custom binds silently vanish for some launches. The log now says which file was read, and every F4 press logs `F4: vehicle mode` with the new mode.
+
+### Fidelity
+
+- **The triangle clip's collectors translate** (`vfx_triangleClip:CS_CollectTriangles` and `_Meshlets`): programs of 1024 threads that declare all 32 KiB of LDS now keep the dwords the translation adds (the wave-base counter, the exchange's, the wave-wide form's meeting table) in the counter UAV instead of LDS. Census: 25,687 cached / 202 refused → **25,693 / 196**, and every `no wave32 lowering` line is gone. Their cost is not measured yet (they did not dispatch in the sessions used to test them). Details: `docs/collect-triangles.md`.
+
+### Known Issues / In Progress (unchanged)
+- `GS_VoxelizeGeneric_*` (195 containers) still refuse: no geometry stage.
+- `VICTORY_PORT_CBV` is scaffolding only, off by default.
+
 ## 0.1.4.2
 
 ### Fidelity
