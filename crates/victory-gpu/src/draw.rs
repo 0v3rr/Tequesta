@@ -2335,8 +2335,7 @@ impl State {
             }
             // Renderer port 5 (VICTORY_PORT_CBV=1): a root constant buffer is
             // translated to read its bytes as a raw SRV, so bind it as one.
-            let cbv_srv = crate::port_cbv::on();
-            for (views, srv) in [(&stage.root_cbvs, cbv_srv), (&stage.root_srvs, true)] {
+            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
@@ -5181,15 +5180,6 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        // Renderer port 5 (VICTORY_PORT_CBV=1): the slot's raw
-                        // twin (a raw view of the title's bytes in place) serves
-                        // the shader, which reads constant buffers as raw bytes.
-                        // No copy at submission.
-                        if crate::port_cbv::on() && crate::port_cbv::raw_ok(address) {
-                            host.make_at(index, &View::Constant(address, size));
-                            crate::port_cbv::in_place(size);
-                            continue;
-                        }
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;

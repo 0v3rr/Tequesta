@@ -5543,42 +5543,6 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
-/// Renderer port 5: a constant buffer's twin as a raw buffer view of its
-/// bytes (see `make_twinned`'s `View::Constant`). False when the bytes are not
-/// on 16 (the twin is left as the CBV then).
-fn cbv_raw_twin(
-    shadow: &std::sync::Arc<crate::shadow::Shadow>,
-    address: u64,
-    size: u32,
-    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> bool {
-    let Some(host) = host() else { return false };
-    let offset = shadow.offset(address);
-    let len = u64::from(size);
-    if offset % 16 != 0 || len == 0 || !len.is_multiple_of(4) {
-        return false;
-    }
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_TYPELESS,
-        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Buffer: D3D12_BUFFER_SRV {
-                FirstElement: offset / 4,
-                NumElements: (len / 4) as u32,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            },
-        },
-    };
-    // SAFETY: a slot of our heap; the range lies in the copy's buffer.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin)
-    };
-    true
-}
-
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -5590,29 +5554,6 @@ fn make_twinned(
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
-            // Renderer port 5 (VICTORY_PORT_CBV=1): the twin is a raw view of
-            // the constant buffer's bytes, which the shader reads as raw bytes
-            // (a CBV cannot be read that way: the port's shaders would read a
-            // CBV where a raw SRV is expected). The buffer must be where the
-            // title wrote it (renderer port 1, VICTORY_PORT_CONSTANTS).
-            if crate::port_cbv::on()
-                && crate::port_cbv::raw_ok(gpu)
-                && let Some(twin) = twin
-                && cbv_raw_twin(&shadow, address, size, twin)
-            {
-                if gpu % 256 == 0 {
-                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                        BufferLocation: gpu,
-                        SizeInBytes: constant_bytes(size),
-                    };
-                    // SAFETY: a slot of our heap; the range lies in the copy.
-                    unsafe { device.CreateConstantBufferView(Some(&desc), at) };
-                } else {
-                    null_buffer_view(at);
-                }
-                crate::port_cbv::twinned();
-                return Some(Some(shadow.buffer.clone()));
-            }
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
