@@ -219,6 +219,24 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`, off by default): shaders translated
+/// to read constant buffers as raw bytes (a table's through the raw twin of
+/// its slot, a root one as a root SRV). Off by default; the host's
+/// `port_cbv` module follows the same switch.
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,

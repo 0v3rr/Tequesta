@@ -8260,6 +8260,54 @@ impl<'a> Lower<'a> {
         super::shader_opt() & super::bitcode::opt::WIDE != 0
     }
 
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): when on, a constant buffer
+    /// read becomes a raw view of its bytes (a table's through the raw twin
+    /// of its slot; a root one as a root SRV in ROOT_CBV_SPACE). Returns
+    /// `Some(handle)` when the read can be served that way, `None` to fall
+    /// back to the normal constant buffer view.
+    fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::constants_raw() {
+            return Ok(None);
+        }
+        if let Source::Built { address, .. } = src {
+            if self.root_copy.is_some() {
+                return Ok(None);
+            }
+            let Some(&rp) = self.x.native.layout.get(address.param) else {
+                return Ok(None);
+            };
+            let kind = self
+                .x
+                .native
+                .used
+                .iter()
+                .find(|u| u.user_data == rp.user_data)
+                .map(|u| u.kind);
+            if rp.root == RootType::Descriptor
+                && matches!(kind, Some(ResourceType::Cbv) | None)
+            {
+                return Ok(Some(self.s.root_srv_handle(rp.slot)));
+            }
+            return Ok(None);
+        }
+        if super::shader::raw_views() == 0 {
+            return Ok(None);
+        }
+        let x = self.x;
+        let scalar = &self.scalar;
+        let through_heap = src.leaves().iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
+                .get(load)
+                .and_then(|a| x.native.layout.get(a.param))
+                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+            _ => false,
+        });
+        if !through_heap {
+            return Ok(None);
+        }
+        Ok(Some(self.handle(site, src, false, (11, 0))?))
+    }
+
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
     /// read in the current block by one call for every four of them
     /// ([`Self::wide_loads`]). They are the dwords of ONE console load,
@@ -8465,7 +8513,14 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        // Renderer port 5 (VICTORY_PORT_CBV=1): when on, read the constant
+        // buffer as raw bytes (raw view of the title's bytes in place).
+        let raw = self.constants_raw(site, src)?;
+        let h = match raw {
+            Some(h) => h,
+            None => self.handle(site, src, false, (13, 0x1_0000))?,
+        };
+        let as_raw = raw.is_some();
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
