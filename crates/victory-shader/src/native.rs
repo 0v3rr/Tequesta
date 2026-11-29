@@ -516,18 +516,20 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             _ => return Err(Malformed("unknown FSPX metadata record")),
         }
         let root = RootType::from_raw(e[5].into());
+        let kind = match e[4] {
+            0 => ResourceType::Srv,
+            1 => ResourceType::Sampler,
+            2 => ResourceType::Cbv,
+            3 => ResourceType::Uav,
+            n => ResourceType::Other(n),
+        };
+        let stride = if kind == ResourceType::Sampler { 0 } else { 4 };
         let u = UsedResource {
-            kind: match e[4] {
-                0 => ResourceType::Srv,
-                1 => ResourceType::Sampler,
-                2 => ResourceType::Cbv,
-                3 => ResourceType::Uav,
-                n => ResourceType::Other(n),
-            },
+            kind,
             root,
             table_offset_dwords: le32(e, 8),
             lower_bound: le32(e, 12),
-            stride: 0,
+            stride,
             dwords: e[20],
             user_data: e[21],
             slot: e[22],
@@ -535,6 +537,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
+            RootType::Constants => u32::from(u.dwords).max(1),
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
