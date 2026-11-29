@@ -85,8 +85,19 @@ keep them apart, as on the console.
 
 1. `cargo test -p victory-shader --lib` (395 pass today).
 2. `VICTORY_WAVE_WHY=1 victory translate shaders.rpf --warm <the two hashes>`:
-   no `WAVE64-LDS`, and both translate (the warm-up line says `2 translated`).
-3. `victory translate ... --pipelines` for the two: the host PSOs are created.
-4. A run in the played configuration: no device removal, the census says 202 ->
-   200 refused, and the draw buckets compared against `run-queuefix.log` /
-   `run-defrag-only.log` (the defrag's arms) before any default changes.
+   no `WAVE64-LDS`, and both translate and validate.
+3. `victory shaders shaders.rpf --jobs 12`: **25,693 cached, 196 refused** (was
+   25,687 / 202), every `no wave32 lowering` line gone.
+4. A run: the NVIDIA driver created the meshlet collector's pipeline
+   (`host pipeline shaders=[compute 6b82bc7d22016cb5]`) with the UAV root and
+   the 8,192-dword LDS group, no error, no device removal, no hang; frame rate
+   unchanged (18.6 against 16.6 fps at 1,000-1,500 draws, two arms that - it
+   turned out - ran the same work, so that is the noise, not the pass).
+
+## Still open
+
+Neither collector dispatched in the two 4-minute sessions (their pipelines were
+preloaded, never bound: no `first bind` line for either hash). Their cost - the
+device-memory meeting spin - is therefore unmeasured. Left out is still possible
+with `VICTORY_LEAVE_OUT=6832a9da15c2e584,6b82bc7d22016cb5` for an A/B in a
+session that reaches heavy clipped VFX.
