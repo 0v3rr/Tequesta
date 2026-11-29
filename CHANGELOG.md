@@ -4,13 +4,22 @@
 
 ### Input
 
-- **XInput gamepads the system API misses are now detected.** Many pads
-  (e.g. the reference controller) are exposed only by Microsoft GameInput's
-  XInput provider, which was opt-in behind `VICTORY_GAMEPAD_SHIM=1`; the
-  system `XInput1_4.dll` returned "not connected" for them, so they never
-  appeared. The provider is now tried first by default
+- **Xbox / XInput pads are no longer ignored.** Two causes, both fixed:
+  - **Custom Key Bindings turned XInput off**: with `VICTORY_MNK=1` the
+    runtime skipped every XInput slot, so a real pad was dropped. XInput is
+    now always read.
+  - **The launcher passed `bindings.ini` even with the option off**, so the
+    runtime read keyboard binds anyway. It is now passed only when CUSTOM
+    KEY BINDINGS is ON.
+- **New `VICTORY_KEYBOARD` switch** (F1: `KEYBOARD DEVICE` ->
+  `OFF (GAMEPAD ONLY)`): the keyboard is no device, feeds no stand-in pad and
+  reads no binds — gamepad only.
+- **Pads the system API misses are now detected too.** Many pads are exposed
+  only by Microsoft GameInput's XInput provider, which was opt-in behind
+  `VICTORY_GAMEPAD_SHIM=1`; the system `XInput1_4.dll` returned "not
+  connected" for them. The provider is now tried first by default
   (`VICTORY_GAMEPAD_SHIM=0` opts out), with the system XInput DLLs as
-  fallbacks; the system still answers any slot the provider misses.
+  fallbacks.
 
 ### Performance
 
