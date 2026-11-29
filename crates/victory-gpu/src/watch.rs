@@ -59,6 +59,9 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        // The lock-free mirror readers use ([`nothing_new_checked`]). Only
+        // writers under the journal's write lock set it.
+        WRITTEN_EPOCHS.set(page, now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -149,6 +152,108 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead_asked: 0,
     kept: false,
 });
+
+/// A lock-free mirror of [`Journal::written`], so that a copy's "nothing new"
+/// check ([`nothing_new_checked`]) reads the page epochs without the journal's
+/// lock and without a `BTreeMap` walk. Three levels: 32,768 × 4 GiB, 64 ×
+/// 64 MiB, 1,024 × 64 KiB. Only writers under the journal's write lock set it;
+/// readers load atomically (from nvidia #1094).
+struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
+
+type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
+
+impl PageEpochs {
+    const L0_LEN: usize = 1 << 15;
+    const L1_LEN: usize = 1 << 6;
+    const L2_LEN: usize = 1 << 10;
+    const L1_SHIFT: usize = 10;
+    const L0_SHIFT: usize = 16;
+
+    const fn new() -> Self {
+        Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN])
+    }
+
+    fn set(&self, page: usize, now: u64) {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+        let Some(slot0) = self.0.get(page >> Self::L0_SHIFT) else {
+            return;
+        };
+        let mut mid_ptr = slot0.load(Acquire);
+        if mid_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const {
+                std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
+            }; Self::L1_LEN]));
+            match slot0.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => mid_ptr = fresh,
+                // SAFETY: allocated just above, lost the race, not shared.
+                Err(existing) => {
+                    drop(unsafe { Box::from_raw(fresh) });
+                    mid_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `mid_ptr` is non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let slot1 = &mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)];
+        let mut leaf_ptr = slot1.load(Acquire);
+        if leaf_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const {
+                std::sync::atomic::AtomicU64::new(0)
+            }; Self::L2_LEN]));
+            match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => leaf_ptr = fresh,
+                // SAFETY: allocated just above, lost the race, not shared.
+                Err(existing) => {
+                    drop(unsafe { Box::from_raw(fresh) });
+                    leaf_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+    }
+
+    /// Every page in `[first, last)` was copied after its last write (`taken`
+    /// holds the asking each was copied after; `ranged` a range asking that
+    /// covers it, or 0).
+    fn all_within(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        // A page never copied, and no covering range: something to copy.
+        if ranged == 0 && taken.iter().any(|&at| at == 0) {
+            return false;
+        }
+        for page in first..last {
+            let write = {
+                let Some(mid_ptr) = self.0.get(page >> Self::L0_SHIFT).map(|s| s.load(Acquire)) else {
+                    return true;
+                };
+                if mid_ptr.is_null() {
+                    0
+                } else {
+                    // SAFETY: non-null and permanently allocated.
+                    let mid = unsafe { &*mid_ptr };
+                    let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+                    if leaf_ptr.is_null() {
+                        0
+                    } else {
+                        // SAFETY: non-null and permanently allocated.
+                        let leaf = unsafe { &*leaf_ptr };
+                        leaf[page & (Self::L2_LEN - 1)].load(Acquire)
+                    }
+                }
+            };
+            let at = taken[page - first].max(ranged);
+            if write > at {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
@@ -973,8 +1078,11 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    // The page epochs lock-free (a mirror of the journal's `written`, taken
+    // under its write lock): no `BTreeMap` walk per copy, what a frame's
+    // thousands of checks spent their time in.
     (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        && WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
 }
 
 impl Tracked {
