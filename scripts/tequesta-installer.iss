@@ -1,5 +1,5 @@
 #define MyAppName "Tequesta"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Tequesta"
 #define MyAppExeName "Tequesta.exe"
 
@@ -17,6 +17,8 @@ OutputBaseFilename=Tequesta-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\tequesta.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 

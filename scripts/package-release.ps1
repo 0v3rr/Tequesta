@@ -22,6 +22,9 @@ try {
     if (Test-Path "LICENSE") {
         Copy-Item "LICENSE" (Join-Path $StageDir "LICENSE") -Force
     }
+    if (Test-Path "bindings.ini") {
+        Copy-Item "bindings.ini" (Join-Path $StageDir "bindings.ini") -Force
+    }
 
     if ($IncludeDeps) {
         $sl = "nvidia-sdk\Streamline\bin\x64"

@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{
     CONSOLE_VAR, DLSS_VAR, FG_TYPE_VAR, FPS_VAR, FRAMEGEN_VAR, PRESET_VAR, S_RES_VAR,
@@ -13,8 +14,73 @@ use crate::deps::DepsStatus;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreloadPhase {
+    Shaders,
+    Pipelines,
+}
+
+#[derive(Clone)]
+pub struct LaunchControl {
+    pub skip_pipelines: Arc<AtomicBool>,
+    pub active_child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl LaunchControl {
+    pub fn new() -> Self {
+        Self {
+            skip_pipelines: Arc::new(AtomicBool::new(false)),
+            active_child_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn request_skip_pipelines(&self) {
+        self.skip_pipelines.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.active_child_pid.lock() {
+            if let Some(pid) = *guard {
+                kill_pid(pid);
+            }
+        }
+    }
+}
+
+fn kill_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == pid || entry.th32ParentProcessID == pid {
+                    let h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
+                    if !h.is_null() {
+                        let _ = TerminateProcess(h, 0);
+                        CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
 pub enum GameEvent {
     Started { log_path: PathBuf },
+    PreloadProgress { phase: PreloadPhase, cur: usize, total: usize },
+    PreloadPipelinesSkipped,
     LogLine(String),
     Exited(Result<i32, String>),
 }
@@ -101,6 +167,7 @@ pub fn build_launch_env(
     settings: &VictorySettings,
     deps: &DepsStatus,
     settings_file: &Path,
+    bindings_file: &Path,
     launcher_exe: &Path,
 ) -> (String, BTreeMap<String, String>) {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
@@ -283,6 +350,12 @@ pub fn build_launch_env(
     );
     env.insert(FG_TYPE_VAR.to_owned(), fg_type.to_owned());
     env.insert(FPS_VAR.to_owned(), fps_wanted.to_string());
+    if bindings_file.is_file() {
+        env.insert(
+            "VICTORY_MNK_BINDINGS".to_owned(),
+            bindings_file.to_string_lossy().into_owned(),
+        );
+    }
     env.insert(
         "VICTORY_MENU_FILE".to_owned(),
         settings_file.to_string_lossy().into_owned(),
@@ -303,6 +376,7 @@ pub fn spawn_runtime(
     console: String,
     env_vars: BTreeMap<String, String>,
     preload: bool,
+    control: LaunchControl,
     tx: Option<mpsc::Sender<GameEvent>>,
 ) -> std::thread::JoinHandle<i32> {
     std::thread::spawn(move || {
@@ -342,6 +416,7 @@ pub fn spawn_runtime(
                 ],
                 &work_dir,
                 &env_vars,
+                Some(&control),
                 log_file.as_mut(),
                 tx.as_ref(),
             );
@@ -358,6 +433,7 @@ pub fn spawn_runtime(
             ],
             &work_dir,
             &env_vars,
+            None,
             log_file.as_mut(),
             tx.as_ref(),
         );
@@ -384,6 +460,7 @@ fn run_step(
     args: &[&str],
     work_dir: &Path,
     env_vars: &BTreeMap<String, String>,
+    control: Option<&LaunchControl>,
     mut log_file: Option<&mut std::fs::File>,
     tx: Option<&mpsc::Sender<GameEvent>>,
 ) -> Result<i32, String> {
@@ -414,6 +491,11 @@ fn run_step(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start {}: {e}", runtime_exe.display()))?;
+    if let Some(ctrl) = control {
+        if let Ok(mut g) = ctrl.active_child_pid.lock() {
+            *g = Some(child.id());
+        }
+    }
 
     let (line_tx, line_rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
@@ -434,13 +516,47 @@ fn run_step(
     }
     drop(line_tx);
 
+    let mut in_pipelines = false;
+    let mut skipped = false;
     for line in line_rx {
         if let Some(f) = log_file.as_deref_mut() {
             let _ = writeln!(f, "{line}");
         }
+        if let Some(rest) = line.strip_prefix("TEQUESTA_PROGRESS ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(phase_str), Some(cur_s), Some(tot_s)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(cur), Ok(total)) = (cur_s.parse::<usize>(), tot_s.parse::<usize>()) {
+                    let phase = if phase_str == "pipelines" {
+                        in_pipelines = true;
+                        PreloadPhase::Pipelines
+                    } else {
+                        PreloadPhase::Shaders
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(GameEvent::PreloadProgress { phase, cur, total });
+                    }
+                    continue;
+                }
+            }
+        }
+        if in_pipelines && control.is_some_and(|c| c.skip_pipelines.load(Ordering::SeqCst)) {
+            skipped = true;
+            break;
+        }
         if let Some(tx) = tx {
             let _ = tx.send(GameEvent::LogLine(line));
         }
+    }
+    if let Some(ctrl) = control {
+        if let Ok(mut g) = ctrl.active_child_pid.lock() {
+            *g = None;
+        }
+    }
+    if skipped {
+        if let Some(tx) = tx {
+            let _ = tx.send(GameEvent::PreloadPipelinesSkipped);
+        }
+        return Ok(0);
     }
 
     let status = child

@@ -157,6 +157,9 @@ struct Checks {
 /// made on the GPU. A run of the title then finds them there instead of
 /// translating each at its first use.
 pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()> {
+    let total_s = paths.len().max(1);
+    println!("TEQUESTA_PROGRESS shaders 0 {total_s}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     // `--warm all`: every container found, whatever its hash.
     let all = file.as_os_str() == "all";
     let mut wanted: HashSet<String> = HashSet::new();
@@ -237,6 +240,8 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
         translated + there + failed,
         began.elapsed().as_secs_f64()
     );
+    println!("TEQUESTA_PROGRESS shaders {total_s} {total_s}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     Ok(())
 }
 

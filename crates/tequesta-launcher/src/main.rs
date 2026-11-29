@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bindings;
 mod config;
 mod deps;
 mod launch;
@@ -16,7 +17,7 @@ use config::{
     VictorySettings, X_RES_VAR,
 };
 use deps::{DepsStatus, DownloadEvent, detect_deps, spawn_download_fidelityfx, spawn_download_streamline};
-use launch::{GameEvent, build_launch_env, resolve_runtime_exe, spawn_runtime};
+use launch::{GameEvent, LaunchControl, PreloadPhase, build_launch_env, resolve_runtime_exe, spawn_runtime};
 use theme::{AMBER, BG, BORDER, CORAL, HEADER_BG, MUTED, RED, ROW_HL, TEAL, WHITE, draw_sunset_bar, section_card, vice_badge};
 use updater::{
     DevBuildAction, ReleaseInfo, UpdateEvent, detect_repo_dir, resolve_github_repo,
@@ -41,10 +42,14 @@ struct TequestaApp {
     cfg: LauncherConfig,
     settings_path: PathBuf,
     settings: VictorySettings,
+    bindings_path: PathBuf,
+    bindings: bindings::KeyBindings,
     deps: DepsStatus,
     status_msg: String,
 
     game_running: bool,
+    preload_ui: Option<PreloadTracker>,
+    launch_ctrl: LaunchControl,
     game_rx: Option<mpsc::Receiver<GameEvent>>,
 
     dl_busy: bool,
@@ -57,6 +62,33 @@ struct TequestaApp {
     latest_release: Option<ReleaseInfo>,
 
     logs: Vec<String>,
+}
+
+#[derive(Default, Clone)]
+struct BarState {
+    cur: usize,
+    total: usize,
+    done: bool,
+    skipped: bool,
+}
+
+impl BarState {
+    fn pct(&self) -> f32 {
+        if self.done || self.skipped {
+            1.0
+        } else if self.total == 0 {
+            0.0
+        } else {
+            (self.cur as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct PreloadTracker {
+    shaders: BarState,
+    pipelines: BarState,
+    pipelines_started: bool,
 }
 
 impl TequestaApp {
@@ -72,6 +104,8 @@ impl TequestaApp {
         let github_repo = resolve_github_repo(repo_dir.as_deref());
         let settings_path = VictorySettings::settings_file_path(&exe_dir, repo_dir.as_deref());
         let settings = VictorySettings::load(&settings_path);
+        let bindings_path = bindings::KeyBindings::file_path(&exe_dir, repo_dir.as_deref());
+        let bindings = bindings::KeyBindings::load(&bindings_path);
         let deps = detect_deps(&exe_dir, repo_dir.as_deref());
 
         let mut app = Self {
@@ -83,9 +117,13 @@ impl TequestaApp {
             cfg,
             settings_path,
             settings,
+            bindings_path,
+            bindings,
             deps,
             status_msg: "Ready.".to_owned(),
             game_running: false,
+            preload_ui: None,
+            launch_ctrl: LaunchControl::new(),
             game_rx: None,
             dl_busy: false,
             dl_progress: None,
@@ -116,6 +154,9 @@ impl TequestaApp {
         self.github_repo = resolve_github_repo(self.repo_dir.as_deref());
         self.settings_path =
             VictorySettings::settings_file_path(&self.exe_dir, self.repo_dir.as_deref());
+        self.bindings_path =
+            bindings::KeyBindings::file_path(&self.exe_dir, self.repo_dir.as_deref());
+        self.bindings = bindings::KeyBindings::load(&self.bindings_path);
         self.deps = detect_deps(&self.exe_dir, self.repo_dir.as_deref());
     }
 
@@ -152,16 +193,18 @@ impl TequestaApp {
             .clone()
             .unwrap_or_else(|| self.exe_dir.clone());
         let (console, env_vars) =
-            build_launch_env(&self.settings, &self.deps, &self.settings_path, &self.exe_path);
+            build_launch_env(&self.settings, &self.deps, &self.settings_path, &self.bindings_path, &self.exe_path);
         let (tx, rx) = mpsc::channel();
+        self.launch_ctrl = LaunchControl::new();
         self.game_running = true;
+        self.preload_ui = if preload { Some(PreloadTracker::default()) } else { None };
         self.game_rx = Some(rx);
         self.status_msg = if preload {
             "Preloading shaders & launching...".to_owned()
         } else {
             "Launching GTA VI...".to_owned()
         };
-        let _ = spawn_runtime(runtime_exe, game_exe, work_dir, console, env_vars, preload, Some(tx));
+        let _ = spawn_runtime(runtime_exe, game_exe, work_dir, console, env_vars, preload, self.launch_ctrl.clone(), Some(tx));
     }
 
     fn check_updates(&mut self) {
@@ -189,14 +232,49 @@ impl TequestaApp {
         spawn_dev_action(repo, action, tx);
     }
 
-    fn poll_channels(&mut self) {
+}
+
+impl TequestaApp {
+    fn poll_channels(&mut self, ctx: &egui::Context) {
+        let mut need_repaint = false;
         let game_events: Vec<_> = self.game_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         if !game_events.is_empty() {
+            need_repaint = true;
             let mut ended = false;
             for ev in game_events {
                 match ev {
                     GameEvent::Started { log_path } => {
                         self.push_log(format!("Runtime started. Log: {}", log_path.display()));
+                    }
+                    GameEvent::PreloadProgress { phase, cur, total } => {
+                        if let Some(ref mut tr) = self.preload_ui {
+                            match phase {
+                                PreloadPhase::Shaders => {
+                                    tr.shaders.cur = cur;
+                                    tr.shaders.total = total;
+                                    if total > 0 && cur >= total {
+                                        tr.shaders.done = true;
+                                        tr.pipelines_started = true;
+                                    }
+                                }
+                                PreloadPhase::Pipelines => {
+                                    tr.shaders.done = true;
+                                    tr.pipelines_started = true;
+                                    tr.pipelines.cur = cur;
+                                    tr.pipelines.total = total;
+                                    if total == 0 || cur >= total {
+                                        tr.pipelines.cur = total.max(cur);
+                                        tr.pipelines.done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GameEvent::PreloadPipelinesSkipped => {
+                        if let Some(ref mut tr) = self.preload_ui {
+                            tr.pipelines.skipped = true;
+                            tr.pipelines.done = true;
+                        }
                     }
                     GameEvent::LogLine(line) => self.push_log(line),
                     GameEvent::Exited(res) => {
@@ -216,12 +294,14 @@ impl TequestaApp {
             }
             if ended {
                 self.game_running = false;
+                self.preload_ui = None;
                 self.game_rx = None;
             }
         }
 
         let dl_events: Vec<_> = self.dl_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         if !dl_events.is_empty() {
+            need_repaint = true;
             let mut done = false;
             for ev in dl_events {
                 match ev {
@@ -252,11 +332,13 @@ impl TequestaApp {
             if done {
                 self.dl_busy = false;
                 self.dl_rx = None;
+                self.deps = detect_deps(&self.exe_dir, self.repo_dir.as_deref());
             }
         }
 
         let upd_events: Vec<_> = self.upd_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         if !upd_events.is_empty() {
+            need_repaint = true;
             let mut done = false;
             for ev in upd_events {
                 match ev {
@@ -300,6 +382,49 @@ impl TequestaApp {
                 self.upd_busy = false;
                 self.upd_rx = None;
             }
+        }
+        if need_repaint {
+            ctx.request_repaint();
+        }
+    }
+
+    fn draw_settings_tab_inline(&mut self, ui: &mut egui::Ui, target_tab: SettingTab) {
+        let series_s = self.settings.get(CONSOLE_VAR) == "series-s";
+        let mut changed = false;
+        section_card(ui, "", |ui| {
+            for def in SETTINGS_DEFS.iter().filter(|d| d.tab == target_tab) {
+                if (series_s && def.var == X_RES_VAR) || (!series_s && def.var == S_RES_VAR) {
+                    continue;
+                }
+                let current = self.settings.get(def.var).to_owned();
+                let shown = VictorySettings::display_label(def, &current);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(def.label).color(WHITE).strong());
+                        if !def.note.is_empty() {
+                            ui.label(egui::RichText::new(def.note).color(MUTED).size(11.0));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt(def.var)
+                            .width(220.0)
+                            .selected_text(egui::RichText::new(&shown).color(TEAL))
+                            .show_ui(ui, |ui| {
+                                for &(val, lbl) in def.values {
+                                    if ui.selectable_label(current == val, lbl).clicked() {
+                                        self.settings.set(def.var, val);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if changed {
+            self.save_all();
+            self.status_msg = "Saved to victory-settings.txt".to_owned();
         }
     }
 
@@ -351,7 +476,7 @@ impl TequestaApp {
 
 impl eframe::App for TequestaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_channels();
+        self.poll_channels(ctx);
         if self.game_running || self.dl_busy || self.upd_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -564,10 +689,131 @@ impl eframe::App for TequestaApp {
                             self.status_msg = "Settings reset to defaults.".to_owned();
                         }
                     });
+                    if let Some(tr) = self.preload_ui.clone() {
+                        ui.add_space(10.0);
+                        section_card(ui, "SHADER & PIPELINE PRECOMPILATION", |ui| {
+                            let s_frac = tr.shaders.pct();
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("1. SHADERS").color(TEAL).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let info = if tr.shaders.total > 0 {
+                                        format!("{:.1}%  ({} / {})", s_frac * 100.0, tr.shaders.cur, tr.shaders.total)
+                                    } else if tr.shaders.done {
+                                        "100.0%".to_owned()
+                                    } else {
+                                        "0.0%".to_owned()
+                                    };
+                                    ui.label(egui::RichText::new(info).color(WHITE).monospace());
+                                });
+                            });
+                            let s_bar = if tr.shaders.total == 0 && !tr.shaders.done {
+                                egui::ProgressBar::new(0.0).animate(true).text("Compiling shaders...")
+                            } else {
+                                egui::ProgressBar::new(s_frac).text(if tr.shaders.done { "Shaders ready" } else { "Compiling shaders..." })
+                            };
+                            ui.add(s_bar);
+
+                            ui.add_space(10.0);
+                            let p_frac = if tr.pipelines_started { tr.pipelines.pct() } else { 0.0 };
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("2. PIPELINES").color(AMBER).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let p_info = if tr.pipelines.skipped {
+                                        "SKIPPED".to_owned()
+                                    } else if !tr.pipelines_started {
+                                        "0.0%  (waiting for shaders)".to_owned()
+                                    } else if tr.pipelines.done {
+                                        if tr.pipelines.total > 0 {
+                                            format!("100.0%  ({} / {})", tr.pipelines.total, tr.pipelines.total)
+                                        } else {
+                                            "100.0%  (cached)".to_owned()
+                                        }
+                                    } else if tr.pipelines.total > 0 {
+                                        format!("{:.1}%  ({} / {})", p_frac * 100.0, tr.pipelines.cur, tr.pipelines.total)
+                                    } else {
+                                        format!("{:.1}%", p_frac * 100.0)
+                                    };
+                                    ui.label(egui::RichText::new(p_info).color(WHITE).monospace());
+                                });
+                            });
+                            let p_text = if tr.pipelines.skipped {
+                                "Pipelines skipped — launching game"
+                            } else if !tr.pipelines_started {
+                                "Waiting for shader pass to finish"
+                            } else if tr.pipelines.done {
+                                "Pipelines ready"
+                            } else {
+                                "Compiling pipelines..."
+                            };
+                            ui.add(egui::ProgressBar::new(p_frac).animate(tr.pipelines_started && !tr.pipelines.done).text(p_text));
+
+                            if tr.pipelines_started && !tr.pipelines.done && !tr.pipelines.skipped {
+                                ui.add_space(8.0);
+                                let skip_btn = egui::Button::new(
+                                    egui::RichText::new("SKIP PIPELINES & LAUNCH").color(WHITE).strong(),
+                                ).fill(CORAL);
+                                if ui.add(skip_btn).clicked() {
+                                    self.launch_ctrl.request_skip_pipelines();
+                                    self.status_msg = "Skipping pipelines and launching...".to_owned();
+                                }
+                            }
+                        });
+                    }
                 }
                 Tab::Upscaling => self.draw_settings_tab(ui, SettingTab::Upscaling),
                 Tab::Graphics => self.draw_settings_tab(ui, SettingTab::Graphics),
-                Tab::Controls => self.draw_settings_tab(ui, SettingTab::Controls),
+                Tab::Controls => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.draw_settings_tab_inline(ui, SettingTab::Controls);
+                        ui.add_space(10.0);
+                        section_card(ui, "KEY BINDINGS (bindings.ini)", |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Preset: GTA V PC (AZERTY)").clicked() {
+                                    self.bindings = bindings::KeyBindings::preset_gtav_azerty();
+                                    self.settings.set("VICTORY_MNK", "1");
+                                    let _ = self.bindings.save(&self.bindings_path);
+                                    self.save_all();
+                                    self.status_msg = "Applied GTA V PC (AZERTY) preset.".to_owned();
+                                }
+                                if ui.button("Preset: GTA V PC (QWERTY)").clicked() {
+                                    self.bindings = bindings::KeyBindings::preset_gtav_qwerty();
+                                    self.settings.set("VICTORY_MNK", "1");
+                                    let _ = self.bindings.save(&self.bindings_path);
+                                    self.save_all();
+                                    self.status_msg = "Applied GTA V PC (QWERTY) preset.".to_owned();
+                                }
+                                if ui.button(egui::RichText::new("Save Bindings").color(TEAL).strong()).clicked() {
+                                    self.settings.set("VICTORY_MNK", "1");
+                                    match self.bindings.save(&self.bindings_path) {
+                                        Ok(()) => {
+                                            self.save_all();
+                                            self.status_msg = format!("Saved {}", self.bindings_path.display());
+                                        }
+                                        Err(e) => self.status_msg = format!("Bindings save error: {e}"),
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            egui::Grid::new("bindings_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for (key, val) in &mut self.bindings.entries {
+                                        ui.label(
+                                            egui::RichText::new(bindings::KeyBindings::label_for(key))
+                                                .color(WHITE),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(val)
+                                                .desired_width(220.0),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    });
+                },
                 Tab::Updates => {
                     section_card(ui, "BINARY RELEASE UPDATES (GITHUB)", |ui| {
                         ui.horizontal(|ui| {
@@ -677,6 +923,7 @@ fn main() -> eframe::Result<()> {
         let repo_dir = detect_repo_dir(&cfg.repo_dir, &exe_dir);
         let settings_path = VictorySettings::settings_file_path(&exe_dir, repo_dir.as_deref());
         let settings = VictorySettings::load(&settings_path);
+        let bindings_path = bindings::KeyBindings::file_path(&exe_dir, repo_dir.as_deref());
         let deps = detect_deps(&exe_dir, repo_dir.as_deref());
         let game_exe = PathBuf::from(cfg.game_exe.trim());
         if let Some(runtime_exe) =
@@ -685,9 +932,9 @@ fn main() -> eframe::Result<()> {
             if game_exe.is_file() {
                 let work_dir = repo_dir.unwrap_or(exe_dir);
                 let (console, env_vars) =
-                    build_launch_env(&settings, &deps, &settings_path, &exe_path);
+                    build_launch_env(&settings, &deps, &settings_path, &bindings_path, &exe_path);
                 let preload = std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
-                let code = spawn_runtime(runtime_exe, game_exe, work_dir, console, env_vars, preload, None)
+                let code = spawn_runtime(runtime_exe, game_exe, work_dir, console, env_vars, preload, LaunchControl::new(), None)
                     .join()
                     .unwrap_or(1);
                 std::process::exit(code);

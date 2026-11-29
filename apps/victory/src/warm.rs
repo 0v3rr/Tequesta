@@ -26,6 +26,13 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+
+fn emit_tequesta_progress(phase: &str, cur: usize, total: usize) {
+    use std::io::Write;
+    println!("TEQUESTA_PROGRESS {phase} {cur} {total}");
+    let _ = std::io::stdout().flush();
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -160,7 +167,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
 pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
+    emit_tequesta_progress("shaders", 0, 1);
     known::use_library(cfg.cache_subdir("shaders")?);
+    emit_tequesta_progress("shaders", 1, 1);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
@@ -178,6 +187,12 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let total_pipelines = all.len();
+    if total_pipelines == 0 {
+        emit_tequesta_progress("pipelines", 1, 1);
+    } else {
+        emit_tequesta_progress("pipelines", 0, total_pipelines);
+    }
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();

@@ -24,6 +24,59 @@ pub enum DownloadEvent {
     Finished(Result<String, String>),
 }
 
+fn contains_streamline_or_dlss(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("sl.interposer.dll").is_file() {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with("sl.") && name.ends_with(".dll")
+                    || name.starts_with("nvngx_dlss") && name.ends_with(".dll")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_streamline_dir(roots: &[PathBuf], max_depth: usize) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
+        if contains_streamline_or_dlss(dir) {
+            return Some(dir.to_path_buf());
+        }
+        if depth == 0 {
+            return None;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return None;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = walk(&p, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    for root in roots {
+        if let Some(found) = walk(root, max_depth) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
     let mut sl_candidates = Vec::new();
     if let Some(env_dir) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
@@ -45,9 +98,17 @@ pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
         fx_candidates.push(repo.join("amd-sdk").join("FidelityFX").join("bin"));
     }
 
+    let mut extra_roots = sl_candidates.clone();
+    extra_roots.push(exe_dir.join("deps"));
+    extra_roots.push(exe_dir.to_path_buf());
+    if let Some(repo) = repo_dir {
+        extra_roots.push(repo.join("deps"));
+        extra_roots.push(repo.join("nvidia-sdk"));
+    }
     let streamline_dir = sl_candidates
         .into_iter()
-        .find(|d| d.join("sl.interposer.dll").is_file());
+        .find(|cand| contains_streamline_or_dlss(cand))
+        .or_else(|| find_streamline_dir(&extra_roots, 3));
     let fidelityfx_dir = fx_candidates
         .into_iter()
         .find(|d| d.join("amd_fidelityfx_framegeneration_dx12.dll").is_file());
