@@ -37,7 +37,22 @@ try {
     }
 
     Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -Force
-    Write-Host "Release ready: $ZipPath" -ForegroundColor Green
+    Write-Host "Portable zip ready: $ZipPath" -ForegroundColor Green
+
+    $iscc = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+    if ($iscc) {
+        Write-Host "Building Windows installer (.exe)..." -ForegroundColor Cyan
+        & $iscc (Join-Path $PSScriptRoot "tequesta-installer.iss")
+        if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+        Write-Host "Installer ready in $DistRoot" -ForegroundColor Green
+    } else {
+        Write-Warning "Inno Setup (ISCC.exe) not found; skipping .exe installer."
+    }
 } finally {
     Pop-Location
 }
