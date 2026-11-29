@@ -67,6 +67,12 @@ pub const SLOT_FAULTS: u8 = 253;
 /// the heap. The host reads from it which of the textures shaders pick by
 /// index they use.
 pub const SLOT_SAMPLED: u8 = 251;
+/// Root SRV `t<SLOT_VIEW_ADDRESSES>`: the title address of every view heap
+/// slot, two dwords each (a buffer view's guest address), after a dword
+/// holding the count. A program that reads a descriptor's address as data
+/// (a ray-tracing structure, builder passes) finds the slot's address here
+/// at run time when its index is computed (`descriptor_data`).
+pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
 /// (the largest host view heap, raw twins included).
 pub const SAMPLED_MARKS: u32 = 1 << 17;

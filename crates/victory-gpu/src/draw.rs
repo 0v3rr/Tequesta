@@ -2370,11 +2370,24 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                    if srv
+                        && matches!(
+                            slot,
+                            victory_shader::emit::SLOT_TABLE_STRIDES
+                                | victory_shader::emit::SLOT_VIEW_ADDRESSES
+                        )
+                    {
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),
-                        // so bind the strides buffer without sweeping the heap.
-                        match self.heap_strides(list) {
+                        // and reads the guest address of a slot it picks by a
+                        // computed index; bind the strides buffer (the view
+                        // addresses follow it) without sweeping the heap.
+                        let offset = if slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
+                            crate::descriptor::host::VIEW_ADDRESSES_OFFSET
+                        } else {
+                            0
+                        };
+                        match self.heap_strides(list).map(|gpu| gpu + offset) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -2384,7 +2397,9 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader inspects table view kinds without a view heap set"),
+                            None => once!(
+                                "a shader reads descriptor metadata without a view heap set"
+                            ),
                         }
                         continue;
                     }

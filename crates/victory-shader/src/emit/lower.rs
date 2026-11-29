@@ -8577,6 +8577,132 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The offset is a whole number of 32-byte resource-heap entries (a
+    /// descriptor picked from the heap, not a table).
+    fn whole_heap_entry(&self, site: Site) -> bool {
+        let Some(a) = self.scalar.get(&site) else {
+            return false;
+        };
+        if !self
+            .x
+            .native
+            .layout
+            .get(a.param)
+            .is_some_and(|p| p.root == RootType::ResourceHeap)
+            || !a.offset.is_multiple_of(32)
+        {
+            return false;
+        }
+        [a.dynamic, a.dynamic2].into_iter().flatten().all(|index| {
+            let Some(&block) = self.def_block.get(&index) else {
+                return false;
+            };
+            self.x.p.blocks[block].insts.iter().any(|i| {
+                let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &i.fields
+                else {
+                    return false;
+                };
+                i.name() == "s_lshl_b32"
+                    && i.write(Reg::S(*code)) == Some(index)
+                    && matches!(
+                        src.get(1),
+                        Some(Operand::Const(133..=159) | Operand::Literal(5..=31))
+                    )
+            })
+        })
+    }
+
+    /// A structure walk takes the first two descriptor words as an address
+    /// in 256-byte units. Every use of the high word must discard the stride
+    /// and flags above bit 15. The remaining words have no host value here.
+    fn reads_heap_address(&self, inst: &Inst, site: Site, code: u8) -> bool {
+        if !self.whole_heap_entry(site) {
+            return false;
+        }
+        let (Some(low), Some(high)) = (inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
+            return false;
+        };
+        let payload = [inst.write(Reg::S(code + 2)), inst.write(Reg::S(code + 3))];
+        let mut masked = Vec::new();
+        for b in &self.x.p.blocks {
+            if b.phis
+                .iter()
+                .any(|p| p.args.iter().any(|v| *v == high || payload.contains(&Some(*v))))
+            {
+                return false;
+            }
+            for i in &b.insts {
+                if i.reads.iter().any(|r| payload.contains(&Some(r.1))) {
+                    return false;
+                }
+                if !i.reads.iter().any(|r| r.1 == high) {
+                    continue;
+                }
+                let Fields::Sop {
+                    dst: Some(Operand::Scalar { code, .. }),
+                    src,
+                    ..
+                } = &i.fields
+                else {
+                    return false;
+                };
+                if i.name() != "s_and_b32"
+                    || !src
+                        .iter()
+                        .any(|op| matches!(op, Operand::Literal(0..=0xffff)))
+                {
+                    return false;
+                }
+                if src.contains(&Operand::Literal(0xffff)) {
+                    masked.extend(i.write(Reg::S(*code)));
+                }
+            }
+        }
+        if masked.is_empty() {
+            return false;
+        }
+        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let Fields::Sop { src, .. } = &i.fields else {
+                return false;
+            };
+            let [Operand::Scalar { code, .. }, Operand::Const(136) | Operand::Literal(8)] =
+                src.as_slice()
+            else {
+                return false;
+            };
+            i.name() == "s_lshr_b64"
+                && i.read(Reg::S(*code)) == Some(low)
+                && i.read(Reg::S(*code + 1))
+                    .is_some_and(|v| masked.contains(&v))
+        })
+    }
+
+    /// The guest (title) address of the heap slot `site` picks at run time,
+    /// from [`crate::emit::shader::SLOT_VIEW_ADDRESSES`].
+    fn heap_view_address(&mut self, site: Site) -> Result<(V, V), Why> {
+        let slot = self.heap_index(site, 0, false)?;
+        let h = self
+            .s
+            .root_srv_handle(crate::emit::shader::SLOT_VIEW_ADDRESSES);
+        let zero = self.s.m.i32(0);
+        let count = self.raw_dwords(h, zero, 1)[0];
+        let slot = self.s.op(
+            self.cur,
+            "binary.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            40,
+            &[slot, count],
+        );
+        self.s.m.tag(slot, Tag::Clamp);
+        let one = self.s.m.i32(1);
+        let entry = self.s.m.bin(self.cur, Bin::Add, slot, one);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(self.cur, Bin::Shl, entry, three);
+        let address = self.raw_dwords(h, byte, 2);
+        Ok((address[0], address[1]))
+    }
+
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
     /// the code also reads as numbers: the console compiler computes sizes
     /// from descriptor bits (an image's width, height, depth, levels; a
@@ -8692,10 +8818,17 @@ impl<'a> Lower<'a> {
             }
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
-            // from the host, the other dwords have no value.
-            if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
-            {
+            // from the host, the other dwords have no value. A descriptor
+            // picked from the heap by a computed index reads its guest
+            // address from SLOT_VIEW_ADDRESSES at run time.
+            let address_words = if count == 4 && self.reads_heap_address(inst, site, code) {
+                Some(self.heap_view_address(site)?)
+            } else if count <= 4 {
+                self.view_address(site)
+            } else {
+                None
+            };
+            if let Some((lo, hi)) = address_words {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     match k {

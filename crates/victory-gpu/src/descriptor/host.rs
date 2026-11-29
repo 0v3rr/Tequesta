@@ -14,6 +14,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// Where the guest view addresses start in the strides upload buffer
+/// ([`victory_shader::emit::SLOT_VIEW_ADDRESSES`]): after the
+/// [`victory_shader::emit::SLOT_STRIDES_COUNT`] stride dwords. The aligned
+/// tail holds a dword with the slot count, then two dwords (the title
+/// address) for each slot.
+pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -2455,11 +2462,17 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // Stride dwords, then the guest view addresses
+                // ([`VIEW_ADDRESSES_OFFSET`]): a dword with the slot count,
+                // two dwords (the title address) per slot, and a null entry.
+                let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + u64::from(extra) + 2) * 8;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
+                    data.add(VIEW_ADDRESSES_OFFSET as usize)
+                        .cast::<u64>()
+                        .write(u64::from(count) + u64::from(extra));
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
@@ -3994,6 +4007,21 @@ impl HostHeap {
         }
     }
 
+    /// The guest (title) address a slot's view names, for
+    /// [`victory_shader::emit::SLOT_VIEW_ADDRESSES`]: written into the
+    /// strides buffer's tail, entry `index + 1` after the count dword. 0
+    /// when the slot has no buffer view.
+    fn write_view_address(&self, index: u32, view: &View) {
+        let Some((_, _, data)) = &self.strides else {
+            return;
+        };
+        let address = view_address(view).unwrap_or(0);
+        let at = VIEW_ADDRESSES_OFFSET as usize + (index as usize + 1) * 8;
+        // SAFETY: inside the mapping (index < count, the buffer sized for
+        // it); shaders read it while we write (a single aligned u64).
+        unsafe { (*data as *mut u64).add(at / 8).write_volatile(address) };
+    }
+
     /// Identity of this host heap instance (see [`release`]).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -4032,6 +4060,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_view_address(index, view);
         self.keep(index, kept.flatten().or(stand_in));
     }
 
@@ -4654,6 +4683,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten().or(stand_in));
+            self.write_view_address(index, &view);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
