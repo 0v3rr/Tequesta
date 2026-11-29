@@ -579,6 +579,20 @@ fn encode_pixel(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
     }
 }
 
+fn pill_size(text: &str) -> (u32, u32) {
+    ((text.len() as u32 * 6 + 24).min(MENU_W), 21)
+}
+
+fn paint_pill(text: &str, is_compile: bool) -> Canvas {
+    let (bw, bh) = pill_size(text);
+    let mut c = Canvas::new(BG);
+    c.rect(0, 0, bw, bh, HEADER_BG);
+    c.border(0, 0, bw, bh, BORDER);
+    c.rect(1, 1, bw.saturating_sub(2), 2, if is_compile { AMBER } else { CORAL });
+    c.text(12, 8, 1, if is_compile { AMBER } else { TEAL }, text);
+    c
+}
+
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
@@ -1492,9 +1506,16 @@ impl Menu {
             self.painted = line.clone();
             self.changed = true;
         }
-        let canvas = (self.changed && main_menu).then(|| self.paint_menu());
-        let lines = (self.changed && canvas.is_none())
-            .then(|| line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()]));
+        let canvas = if self.changed {
+            if main_menu {
+                Some(self.paint_menu())
+            } else {
+                line.as_deref().map(|l| paint_pill(l, centered))
+            }
+        } else {
+            None
+        };
+        let lines = (self.changed && canvas.is_none()).then(|| self.lines());
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(canvas) = canvas {
             self.changed = false;
@@ -1503,14 +1524,22 @@ impl Menu {
             self.changed = false;
             buffers.write(&lines);
         }
-        // The whole box in the middle, or of it the first line's part in the corner.
         let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
+            Some(l) => {
+                let (bw, bh) = pill_size(l);
+                (bw * scale, bh * scale)
+            }
             None => size(scale),
         };
         let (w, h) = (w.min(width), h.min(height));
         let (x, y) = if line.is_some() {
-            (if centered { (width - w) / 2 } else { 0 }, 0)
+            let y = (8 * scale).min(height.saturating_sub(h));
+            let x = if centered {
+                width.saturating_sub(w) / 2
+            } else {
+                (8 * scale).min(width.saturating_sub(w))
+            };
+            (x, y)
         } else {
             ((width - w) / 2, (height - h) / 2)
         };

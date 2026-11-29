@@ -98,6 +98,7 @@ fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
 }
 
 /// The box as rows of `pitch` bytes.
+#[cfg(test)]
 fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 3], pitch: usize) -> Vec<u8> {
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
@@ -109,6 +110,77 @@ fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 3], pitc
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
+            }
+        }
+        for i in 1..scale as usize {
+            out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
+    out
+}
+
+fn encode_rgb(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, 0xFF]),
+        DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, 0xFF]),
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let r = u32::from(r) * 1023 / 255;
+            let g = u32::from(g) * 1023 / 255;
+            let b = u32::from(b) * 1023 / 255;
+            dst[..4].copy_from_slice(&(r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes());
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            let half = |v: u8| {
+                let f = (f32::from(v) / 255.0).powi(2);
+                let bits = f.to_bits();
+                let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+                if exp < -14 { return [0, 0]; }
+                ((((exp + 15).clamp(0, 31) as u16) << 10) | ((bits & 0x7F_FFFF) >> 13) as u16).to_le_bytes()
+            };
+            dst[0..2].copy_from_slice(&half(r));
+            dst[2..4].copy_from_slice(&half(g));
+            dst[4..6].copy_from_slice(&half(b));
+            dst[6..8].copy_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        _ => {}
+    }
+}
+
+fn painted_vice(lines: &[String], shape: Shape, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
+    let bytes = match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => 4,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+        _ => return Vec::new(),
+    };
+    let (width, height) = size(shape, scale);
+    let (w, h) = (width / scale, height / scale);
+    let mut out = vec![0; pitch * height as usize];
+    let mut px = [0u8; 8];
+    for y in 0..h {
+        let top = pitch * (y * scale) as usize;
+        let row_idx = y.saturating_sub(RIM) / CELL.1;
+        for x in 0..w {
+            let rgb = if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                [82, 66, 108]
+            } else if y <= 2 {
+                [255, 102, 140]
+            } else if lit(lines, shape, x, y) {
+                match row_idx {
+                    0 => [72, 224, 212],
+                    1 => [255, 178, 84],
+                    7 | 8 => [255, 102, 140],
+                    9 => [172, 166, 194],
+                    _ => [246, 244, 250],
+                }
+            } else if y < RIM + CELL.1 {
+                [24, 20, 36]
+            } else {
+                [15, 14, 24]
+            };
+            encode_rgb(format, rgb, &mut px[..bytes]);
+            for i in 0..scale {
+                let at = top + (x * scale + i) as usize * bytes;
+                out[at..at + bytes].copy_from_slice(&px[..bytes]);
             }
         }
         for i in 1..scale as usize {
@@ -255,8 +327,10 @@ impl Buffers {
     }
 
     fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
+        let picture = painted_vice(lines, self.shape, self.scale, self.format, self.pitch as usize);
+        if picture.is_empty() {
+            return;
+        }
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
