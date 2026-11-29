@@ -71,6 +71,7 @@ pub(super) struct Shape {
 
 /// The numbers panel's box.
 const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES };
+const DASH: Shape = Shape { columns: 44, lines: 15 };
 
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
@@ -378,6 +379,187 @@ impl Buffers {
 }
 
 /// The panel of a presenter.
+#[derive(Clone, Copy)]
+struct DashSnap {
+    fps: f64,
+    ms: f64,
+    worst: f64,
+    fg_per: u32,
+    draws: f64,
+    dropped: f64,
+    submit_ms: f64,
+    wait_gpu_ms: f64,
+    gpu_ms: f64,
+    copy_ms: f64,
+    mb_up: f64,
+    mb_tex: f64,
+    mb_back: f64,
+    ram_priv_gb: f64,
+    ram_work_gb: f64,
+    vram_used_gb: f64,
+    vram_budget_gb: f64,
+    vram_shared_gb: f64,
+    cost_us: f64,
+}
+
+fn paint_dash(snap: &DashSnap, history: &[f32; 60], hist_pos: usize, shape: Shape, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
+    let bytes = match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => 4,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+        _ => return Vec::new(),
+    };
+    let (width, height) = size(shape, scale);
+    let (w, h) = ((width / scale) as usize, (height / scale) as usize);
+    const BG: [u8; 3] = [15, 14, 24];
+    const HEADER_BG: [u8; 3] = [24, 20, 36];
+    const WELL_BG: [u8; 3] = [10, 9, 18];
+    const BORDER: [u8; 3] = [82, 66, 108];
+    const WHITE: [u8; 3] = [246, 244, 250];
+    const MUTED: [u8; 3] = [156, 150, 180];
+    const CORAL: [u8; 3] = [255, 102, 140];
+    const AMBER: [u8; 3] = [255, 178, 84];
+    const TEAL: [u8; 3] = [72, 224, 212];
+
+    let mut rgb = vec![BG; w * h];
+    let rect = |buf: &mut [[u8; 3]], x: usize, y: usize, rw: usize, rh: usize, col: [u8; 3]| {
+        let x1 = (x + rw).min(w);
+        let y1 = (y + rh).min(h);
+        for yy in y.min(y1)..y1 {
+            buf[yy * w + x.min(x1)..yy * w + x1].fill(col);
+        }
+    };
+    let border = |buf: &mut [[u8; 3]], x: usize, y: usize, rw: usize, rh: usize, col: [u8; 3]| {
+        if rw == 0 || rh == 0 { return; }
+        rect(buf, x, y, rw, 1, col);
+        rect(buf, x, y + rh - 1, rw, 1, col);
+        rect(buf, x, y, 1, rh, col);
+        rect(buf, x + rw - 1, y, 1, rh, col);
+    };
+    let draw_text = |buf: &mut [[u8; 3]], mut x: usize, y: usize, px: usize, col: [u8; 3], s: &str| {
+        for ch in s.bytes() {
+            let rows = glyph(ch.to_ascii_uppercase());
+            for (r, mask) in rows.into_iter().enumerate() {
+                for c in 0..5 {
+                    if (mask >> (4 - c)) & 1 != 0 {
+                        rect(buf, x + c * px, y + r * px, px, px, col);
+                    }
+                }
+            }
+            x += 6 * px;
+        }
+    };
+
+    // Frame + Header
+    border(&mut rgb, 0, 0, w, h, BORDER);
+    rect(&mut rgb, 1, 1, w - 2, 28, HEADER_BG);
+    rect(&mut rgb, 1, 1, w - 2, 2, CORAL);
+
+    // Big FPS (2x)
+    let fps_col = if snap.fps >= 25.0 { TEAL } else if snap.fps >= 15.0 { AMBER } else { CORAL };
+    let fps_str = if snap.fps >= 100.0 { format!("{:.0}", snap.fps) } else { format!("{:.1}", snap.fps) };
+    draw_text(&mut rgb, 8, 7, 2, fps_col, &fps_str);
+    let after_fps = 8 + fps_str.len() * 12 + 3;
+    draw_text(&mut rgb, after_fps, 14, 1, MUTED, "FPS");
+
+    // Frame time + Frame Gen (right side of header)
+    let ft_str = format!("{:.1}MS  MAX {:.0}", snap.ms, snap.worst);
+    draw_text(&mut rgb, w.saturating_sub(8 + ft_str.len() * 6), 7, 1, WHITE, &ft_str);
+    let fg_str = if snap.fg_per > 1 {
+        format!("FG {}X  {:.1} FPS", snap.fg_per, snap.fps * f64::from(snap.fg_per))
+    } else {
+        "FG OFF".to_owned()
+    };
+    let fg_col = if snap.fg_per > 1 { AMBER } else { MUTED };
+    draw_text(&mut rgb, w.saturating_sub(8 + fg_str.len() * 6), 18, 1, fg_col, &fg_str);
+
+    // Frametime graph (60 bars)
+    let gx = 8;
+    let gy = 33;
+    let gw = w - 16;
+    let gh = 30;
+    rect(&mut rgb, gx, gy, gw, gh, WELL_BG);
+    border(&mut rgb, gx, gy, gw, gh, BORDER);
+    for i in 0..60 {
+        let ms = history[(hist_pos + i) % 60];
+        if ms <= 0.0 { continue; }
+        let bh = ((ms / 100.0).clamp(0.06, 1.0) * (gh - 4) as f32).round() as usize;
+        let col = if ms <= 33.4 { TEAL } else if ms <= 66.7 { AMBER } else { CORAL };
+        let bx = gx + 3 + i * 4;
+        if bx + 3 < gx + gw - 1 {
+            rect(&mut rgb, bx, gy + gh - 2 - bh, 3, bh, col);
+        }
+    }
+
+    // Metrics
+    draw_text(&mut rgb, 8, 69, 1, MUTED, "GPU");
+    draw_text(&mut rgb, 32, 69, 1, WHITE, &format!("{:.1}MS", snap.gpu_ms));
+    draw_text(&mut rgb, 88, 69, 1, MUTED, "SUB");
+    let sub_col = if snap.submit_ms > 40.0 { AMBER } else { WHITE };
+    draw_text(&mut rgb, 112, 69, 1, sub_col, &format!("{:.1}MS", snap.submit_ms));
+    draw_text(&mut rgb, 174, 69, 1, MUTED, "WAIT");
+    draw_text(&mut rgb, 204, 69, 1, WHITE, &format!("{:.1}MS", snap.wait_gpu_ms));
+
+    draw_text(&mut rgb, 8, 81, 1, MUTED, "DRAWS");
+    draw_text(&mut rgb, 44, 81, 1, WHITE, &format!("{:.0}", snap.draws));
+    draw_text(&mut rgb, 88, 81, 1, MUTED, "DROP");
+    let drop_col = if snap.dropped >= 1.0 { CORAL } else { TEAL };
+    draw_text(&mut rgb, 118, 81, 1, drop_col, &format!("{:.0}", snap.dropped));
+    draw_text(&mut rgb, 174, 81, 1, MUTED, "COPY");
+    draw_text(&mut rgb, 204, 81, 1, WHITE, &format!("{:.1}MS", snap.copy_ms));
+
+    draw_text(&mut rgb, 8, 93, 1, MUTED, "UP");
+    draw_text(&mut rgb, 26, 93, 1, WHITE, &format!("{:.0}M", snap.mb_up));
+    draw_text(&mut rgb, 88, 93, 1, MUTED, "TEX");
+    draw_text(&mut rgb, 112, 93, 1, WHITE, &format!("{:.0}M", snap.mb_tex));
+    draw_text(&mut rgb, 174, 93, 1, MUTED, "BACK");
+    draw_text(&mut rgb, 204, 93, 1, WHITE, &format!("{:.0}M", snap.mb_back));
+
+    // Divider
+    rect(&mut rgb, 8, 104, w - 16, 1, BORDER);
+
+    // VRAM + Bar
+    draw_text(&mut rgb, 8, 109, 1, CORAL, "VRAM");
+    draw_text(&mut rgb, 38, 109, 1, WHITE, &format!("{:.1}/{:.1} GB", snap.vram_used_gb, snap.vram_budget_gb));
+    let shd = format!("SHD {:.1}", snap.vram_shared_gb);
+    draw_text(&mut rgb, w.saturating_sub(8 + shd.len() * 6), 109, 1, MUTED, &shd);
+
+    let bx = 8;
+    let by = 119;
+    let bw = w - 16;
+    rect(&mut rgb, bx, by, bw, 5, WELL_BG);
+    border(&mut rgb, bx, by, bw, 5, BORDER);
+    let ratio = if snap.vram_budget_gb > 0.1 { (snap.vram_used_gb / snap.vram_budget_gb).clamp(0.0, 1.0) } else { 0.0 };
+    let fill = ((bw - 2) as f64 * ratio).round() as usize;
+    let bar_col = if ratio > 0.92 { CORAL } else if ratio > 0.80 { AMBER } else { TEAL };
+    if fill > 0 {
+        rect(&mut rgb, bx + 1, by + 1, fill.min(bw - 2), 3, bar_col);
+    }
+
+    // RAM + HUD cost
+    draw_text(&mut rgb, 8, 128, 1, CORAL, "RAM");
+    draw_text(&mut rgb, 32, 128, 1, WHITE, &format!("{:.1} GB", snap.ram_priv_gb));
+    draw_text(&mut rgb, 88, 128, 1, MUTED, &format!("WS {:.1}", snap.ram_work_gb));
+    let hud_str = format!("HUD {:.0}US", snap.cost_us);
+    draw_text(&mut rgb, w.saturating_sub(8 + hud_str.len() * 6), 128, 1, MUTED, &hud_str);
+
+    let mut out = vec![0u8; pitch * height as usize];
+    let mut px = [0u8; 8];
+    for y in 0..h {
+        let top = pitch * (y * scale as usize);
+        for x in 0..w {
+            encode_rgb(format, rgb[y * w + x], &mut px[..bytes]);
+            for i in 0..scale as usize {
+                let at = top + (x * scale as usize + i) * bytes;
+                out[at..at + bytes].copy_from_slice(&px[..bytes]);
+            }
+        }
+        for i in 1..scale as usize {
+            out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
+    out
+}
+
 pub(super) struct Panel {
     since: Instant,
     frames: u32,
@@ -387,6 +569,9 @@ pub(super) struct Panel {
     cost: Duration,
     before: Counters,
     lines: Vec<String>,
+    snap: Option<DashSnap>,
+    history: [f32; 60],
+    hist_pos: usize,
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
@@ -403,6 +588,9 @@ impl Panel {
             cost: Duration::ZERO,
             before: Counters::default(),
             lines: Vec::new(),
+            snap: None,
+            history: [0.0; 60],
+            hist_pos: 0,
             changed: false,
             buffers: None,
             failed: false,
@@ -426,7 +614,10 @@ impl Panel {
             self.frames = 0;
         }
         self.frames += 1;
-        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
+        let dt_ms = (now - self.last).as_secs_f64() * 1e3;
+        self.worst = self.worst.max(dt_ms);
+        self.history[self.hist_pos] = dt_ms as f32;
+        self.hist_pos = (self.hist_pos + 1) % 60;
         self.last = now;
         let elapsed = now - self.since;
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
@@ -438,7 +629,33 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let (working, private) = process_memory();
+        let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+        let idle = (c[1] / 1e3).min(ms);
+        self.snap = Some(DashSnap {
+            fps: 1e3 / ms.max(0.001),
+            ms,
+            worst: self.worst,
+            fg_per: crate::streamline::shown_per_frame(),
+            draws: c[10],
+            dropped: c[8],
+            submit_ms: c[0] / 1e3,
+            wait_gpu_ms: c[3] / 1e3,
+            gpu_ms: ms - idle,
+            copy_ms: c[5] / 1e3,
+            mb_up: c[7] / 1e6,
+            mb_tex: c[4] / 1e6,
+            mb_back: c[6] / 1e6,
+            ram_priv_gb: gb(private),
+            ram_work_gb: gb(working),
+            vram_used_gb: gb(used),
+            vram_budget_gb: gb(budget),
+            vram_shared_gb: gb(shared),
+            cost_us: cost,
+        });
+        self.lines = text(&c, ms, self.worst, cost, host);
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -465,15 +682,22 @@ impl Panel {
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, PANEL, format, scale);
+            self.buffers = Buffers::new(host, DASH, format, scale);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines);
+            if let Some(snap) = &self.snap {
+                let picture = paint_dash(snap, &self.history, self.hist_pos, buffers.shape, buffers.scale, buffers.format, buffers.pitch as usize);
+                if !picture.is_empty() {
+                    buffers.turn = (buffers.turn + 1) % UPLOADS;
+                    unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), buffers.uploads[buffers.turn].1, picture.len()) };
+                    buffers.fresh = true;
+                }
+            }
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
+        buffers.copy(&list.list, back, (8 * scale, 8 * scale), (width, height));
         self.cost += began.elapsed();
     }
 }
