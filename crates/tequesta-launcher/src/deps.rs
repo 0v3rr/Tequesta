@@ -98,6 +98,12 @@ pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
     sl_candidates.push(exe_dir.join("deps"));
     if let Some(repo) = repo_dir {
         sl_candidates.push(repo.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            sl_candidates.push(exe_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+            sl_candidates.push(exe_dir.join("deps").join("streamline"));
+        }
+    }
     }
 
     let mut fx_candidates = Vec::new();
@@ -116,6 +122,12 @@ pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
     if let Some(repo) = repo_dir {
         extra_roots.push(repo.join("deps"));
         extra_roots.push(repo.join("nvidia-sdk"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            extra_roots.push(exe_dir.join("nvidia-sdk"));
+            extra_roots.push(exe_dir.join("deps").join("streamline"));
+        }
+    }
     }
     let streamline_dir = sl_candidates
         .into_iter()

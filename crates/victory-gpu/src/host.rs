@@ -10728,8 +10728,8 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | VIctory-tequesta {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | VIctory-tequesta {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -10743,12 +10743,18 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("victory-caption".into())
                 .spawn(|| {
+                    let mut icon_applied_hwnd: usize = 0;
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
                                 let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                                #[cfg(windows)]
+                                if hwnd != 0 && hwnd != icon_applied_hwnd {
+                                    icon_applied_hwnd = hwnd;
+                                    apply_tequesta_window_icon(hwnd as isize);
+                                }
                             },
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
@@ -13060,3 +13066,92 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+
+#[cfg(windows)]
+pub(crate) fn apply_tequesta_window_icon(hwnd_raw: isize) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(
+            hInst: isize,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fuLoad: u32,
+        ) -> isize;
+        fn PostMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> i32;
+        fn GetAncestor(hwnd: isize, gaFlags: u32) -> isize;
+        fn IsWindow(hWnd: isize) -> i32;
+    }
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const GA_ROOT: u32 = 2;
+
+    if hwnd_raw == 0 {
+        return;
+    }
+
+    let target = unsafe {
+        let root = GetAncestor(hwnd_raw, GA_ROOT);
+        if root != 0 && IsWindow(root) != 0 {
+            root
+        } else if IsWindow(hwnd_raw) != 0 {
+            hwnd_raw
+        } else {
+            return;
+        }
+    };
+
+    let mut ico_paths: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Games\Tequestassets	equesta.ico"),
+        PathBuf::from("assets/tequesta.ico"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            ico_paths.push(dir.join("assets/tequesta.ico"));
+            ico_paths.push(dir.join("tequesta.ico"));
+        }
+    }
+
+    let mut hicon_small: isize = 0;
+    let mut hicon_big: isize = 0;
+
+    for p in ico_paths {
+        if !p.is_file() {
+            continue;
+        }
+        let wide: Vec<u16> = OsStr::new(&p)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            if hicon_small == 0 {
+                hicon_small = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+            }
+            if hicon_big == 0 {
+                hicon_big = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 256, 256, LR_LOADFROMFILE);
+            }
+        }
+        if hicon_small != 0 && hicon_big != 0 {
+            break;
+        }
+    }
+
+    unsafe {
+        if hicon_small != 0 {
+            let _ = PostMessageW(target, WM_SETICON, ICON_SMALL, hicon_small);
+        }
+        if hicon_big != 0 {
+            let _ = PostMessageW(target, WM_SETICON, ICON_BIG, hicon_big);
+        }
+    }
+}

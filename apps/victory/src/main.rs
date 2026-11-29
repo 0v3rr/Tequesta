@@ -651,3 +651,94 @@ mod tests {
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
     }
 }
+
+
+#[cfg(windows)]
+pub(crate) fn apply_tequesta_window_icon(hwnd_raw: isize) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(
+            hInst: isize,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fuLoad: u32,
+        ) -> isize;
+        fn SendMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> isize;
+        fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
+    }
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    if hwnd_raw == 0 {
+        return;
+    }
+
+    let mut ico_paths: Vec<PathBuf> = vec![
+        PathBuf::from("assets/tequesta.ico"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/tequesta.ico"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            ico_paths.push(dir.join("assets/tequesta.ico"));
+            ico_paths.push(dir.join("tequesta.ico"));
+        }
+    }
+
+    let mut hicon_small: isize = 0;
+    let mut hicon_big: isize = 0;
+
+    for p in ico_paths {
+        if !p.is_file() {
+            continue;
+        }
+        let wide: Vec<u16> = OsStr::new(&p)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            if hicon_small == 0 {
+                hicon_small = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+            }
+            if hicon_big == 0 {
+                hicon_big = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 256, 256, LR_LOADFROMFILE);
+            }
+        }
+        if hicon_small != 0 || hicon_big != 0 {
+            break;
+        }
+    }
+
+    // Fallback: icône embarquée dans le module courant (ID 1)
+    if hicon_small == 0 || hicon_big == 0 {
+        unsafe {
+            let hmod = GetModuleHandleW(std::ptr::null());
+            if hmod != 0 {
+                if hicon_small == 0 {
+                    hicon_small = LoadImageW(hmod, 1 as *const u16, IMAGE_ICON, 16, 16, 0);
+                }
+                if hicon_big == 0 {
+                    hicon_big = LoadImageW(hmod, 1 as *const u16, IMAGE_ICON, 256, 256, 0);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        if hicon_small != 0 {
+            SendMessageW(hwnd_raw, WM_SETICON, ICON_SMALL, hicon_small);
+        }
+        if hicon_big != 0 {
+            SendMessageW(hwnd_raw, WM_SETICON, ICON_BIG, hicon_big);
+        }
+    }
+}

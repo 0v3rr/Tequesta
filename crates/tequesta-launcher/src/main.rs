@@ -924,25 +924,36 @@ impl eframe::App for TequestaApp {
 
 fn load_viewport_icon() -> Option<egui::IconData> {
     let candidates = [
-        PathBuf::from("assets/tequesta_256.png"),
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("assets/tequesta_256.png"))).unwrap_or_default(),
+        PathBuf::from("assets/tequesta_256.rgba"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("assets/tequesta_256.rgba")))
+            .unwrap_or_default(),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/tequesta_256.rgba"),
     ];
-    for p in candidates {
-        if p.is_file() {
-            if let Ok(bytes) = std::fs::read(&p) {
-                if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() > 24 {
-                    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-                    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-                    if w > 0 && h > 0 {
-                        // Repli via image décodée ou fallback RGBA minimal si pas de crate image
-                        let _ = (w, h);
-                    }
+
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() >= 8 {
+                let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                let rgba = bytes[8..].to_vec();
+                if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                    return Some(egui::IconData {
+                        rgba,
+                        width: w,
+                        height: h,
+                    });
                 }
             }
         }
     }
     None
 }
+
 
 fn main() -> eframe::Result<()> {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Tequesta.exe"));
@@ -977,7 +988,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: if let Some(icon) = load_viewport_icon() { egui::ViewportBuilder::default().with_icon(icon) } else { egui::ViewportBuilder::default() }
             .with_inner_size([920.0, 640.0])
             .with_min_inner_size([780.0, 520.0]),
         ..Default::default()

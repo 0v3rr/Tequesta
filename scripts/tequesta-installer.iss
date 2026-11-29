@@ -33,5 +33,5 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\Tequesta-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\tequesta.ico"
-Name: "{autodesktop}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\tequesta.ico"
+Name: "{autoprograms}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\tequesta.ico"; WorkingDir: "{app}"
+Name: "{autodesktop}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\tequesta.ico"; WorkingDir: "{app}"
