@@ -37,7 +37,7 @@
 ## Quick Start (Recommended — Installer)
 
 ### How to Install
-1. Download **`Tequesta-Setup-0.1.2.exe`** from the [latest GitHub release](https://github.com/0v3rr/Tequesta/releases/latest).
+1. Download **`Tequesta-Setup-0.x.x.exe`** from the [latest GitHub release](https://github.com/0v3rr/Tequesta/releases/latest).
 2. Run the installer (default path: `%LOCALAPPDATA%\Programs\Tequesta`).
 3. Launch **Tequesta** from your Desktop or Start Menu shortcut.
 4. In the **`Play`** tab, point Tequesta to your local `game_scarlett_master.exe` dump and launch.
