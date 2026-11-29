@@ -1,0 +1,15 @@
+port_static = true
+fps_cap = 30
+mouse_sensitivity = 2.0
+show_fps_hud = true
+resolution_scale = 50
+borderless_fullscreen = true
+raw_views = false
+kbm_native = true
+ambient_gi = true
+reflection_probe_guard = true
+thin_lists = true
+join_parts = 1
+card_rehash_runs = true
+shader_prewarm = true
+pipeline_precache = true
