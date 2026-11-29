@@ -4360,11 +4360,18 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
+        if gpu % 256 == 0 {
+            // SAFETY: a slot of our heap; the memory is the caller's.
+            unsafe {
+                host.device
+                    .CreateConstantBufferView(Some(&desc), self.at(index))
+            };
+        } else {
+            // Renderer port 5: the bytes are in place on the title's 16-byte
+            // grid, where a CBV is not allowed; the port's shaders read the
+            // raw twin, so the slot itself shows nothing.
+            null_buffer_view(self.at(index));
+        }
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
