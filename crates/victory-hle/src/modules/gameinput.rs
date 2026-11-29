@@ -1280,30 +1280,49 @@ mod host {
     fn gameinput_shim() -> Option<(GetState, SetState)> {
         use windows_sys::Win32::Foundation::FreeLibrary;
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::core::w;
         static API: std::sync::OnceLock<Option<(GetState, SetState)>> = std::sync::OnceLock::new();
         *API.get_or_init(|| {
-            if !std::env::var_os("VICTORY_GAMEPAD_SHIM").is_some_and(|v| v == "1") {
+            // On by default: the system XInput (XInput1_4.dll) does not expose
+            // every pad the GameInput provider does, and pads it misses are
+            // not detected at all (`VICTORY_GAMEPAD_SHIM=0` turns this off).
+            // On the reference controller the four system slots returned 1167
+            // while GameInput's XInput saw the pad.
+            if std::env::var_os("VICTORY_GAMEPAD_SHIM").is_some_and(|v| v == "0") {
                 return None;
             }
-            // Load only the installed GameInput DLL. Keep it loaded for the
-            // lifetime of the cached, ABI-compatible XInput function pointers.
-            unsafe {
-                let module = LoadLibraryW(windows_sys::w!(r"C:\Program Files\Microsoft GameInput\x64\XInput1_3.dll"));
+            // The GameInput provider first; then the system XInput DLLs, for
+            // hosts without the package (and pads only XInput1_3 exposes).
+            // Kept loaded: the cached function pointers must stay valid.
+            let paths: [*const u16; 4] = [
+                w!(r"C:\Program Files\Microsoft GameInput\x64\XInput1_3.dll"),
+                w!(r"C:\Program Files (x86)\Microsoft GameInput\x64\XInput1_3.dll"),
+                w!("XInput1_4.dll"),
+                w!("XInput1_3.dll"),
+            ];
+            for path in paths {
+                // SAFETY: a NUL-terminated wide path; a plain load.
+                let module = unsafe { LoadLibraryW(path) };
                 if module.is_null() {
-                    return None;
+                    continue;
                 }
-                match (GetProcAddress(module, c"XInputGetState".as_ptr().cast()),
-                       GetProcAddress(module, c"XInputSetState".as_ptr().cast())) {
-                    (Some(get), Some(set)) => Some((
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
-                    )),
-                    _ => {
-                        FreeLibrary(module);
-                        None
+                // SAFETY: a live module's exports; the signatures are XInput's.
+                unsafe {
+                    match (GetProcAddress(module, c"XInputGetState".as_ptr().cast()),
+                           GetProcAddress(module, c"XInputSetState".as_ptr().cast())) {
+                        (Some(get), Some(set)) => {
+                            return Some((
+                                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
+                                std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
+                            ));
+                        }
+                        _ => {
+                            FreeLibrary(module);
+                        }
                     }
                 }
             }
+            None
         })
     }
 
