@@ -19,7 +19,11 @@ OutputBaseFilename=Tequesta-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+; The icon is not in the source tree (assets/ is ignored); use it when a local
+; copy is present, so a release build with the branding assets still gets it.
+#if FileExists(AddBackslash(SourcePath) + "..\assets\tequesta.ico")
 SetupIconFile=..\assets\tequesta.ico
+#endif
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -35,5 +39,5 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\Tequesta-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\tequesta.ico"; WorkingDir: "{app}"
-Name: "{autodesktop}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\tequesta.ico"; WorkingDir: "{app}"
+Name: "{autoprograms}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{autodesktop}\Tequesta"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
