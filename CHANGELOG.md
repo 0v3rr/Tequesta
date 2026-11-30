@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7-pre
+
+*Pre-release. The updater's `/releases/latest` does not return pre-releases, so 0.1.6 installs stay on 0.1.6 until this is marked a full release.*
+
+### Fixed
+
+- **The triangle clip's collectors are refused again by default.** 0.1.5 moved the dwords their translation adds (the wave-base counter and the meeting table) into the counter UAV, but that UAV is a single buffer for the whole process: the many thread groups of a collector dispatch shared one counter and one table, and a group could spin on a meeting another group had already spent. The reports show the meshlet collector (`CS_CollectTriangles_Meshlets`, `6b82bc7d22016cb5`) bound and its host pipeline made 6–7 seconds before the device was removed (`0x887A0006`) in issues #4 and #5, and before `0x8007000E` in issue #6. The collectors are refused as in 0.1.4.2 (their pipelines are dropped), and any program whose LDS would grow past the host group's 32 KiB is refused instead of being given an invalid group. `VICTORY_COLLECT_TRIANGLES=1` opts the UAV path back in for an experiment; the shader cache key includes the switch, so translations made by 0.1.5/0.1.6 are not served. Details: `docs/collect-triangles.md`.
+
 ## 0.1.6
 
 ### Added

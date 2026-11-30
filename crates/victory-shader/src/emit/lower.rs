@@ -1856,10 +1856,17 @@ pub fn sampled_marks_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and whether the collectors keep
+/// the translation's own dwords in the counter UAV (`collect_triangles_uav_on`).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(collect_triangles_uav_on()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1909,6 +1916,22 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 /// threads from a group counter (`ticket`). `VICTORY_THREAD_TICKET=0`: as before.
 fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_COLLECT_TRIANGLES=1` (off by default): a program whose own LDS is all of the host
+/// group's 32 KiB (the triangle clip's collectors) keeps the dwords the translation adds in
+/// [`MEET_TABLE_DWORD`] of the counter UAV instead of refusing.
+///
+/// Off because that UAV is a single buffer for the whole process: its dwords past the three
+/// tallies hold the wave-base counter and the meeting table of *one* group, so the several
+/// thread groups of a collector dispatch overwrite each other's counter and table. A group can
+/// then wait on a meeting another group has already spent, and the card is left spinning until
+/// Windows removes it (`0x887A0006`; issues #4 and #5, 2026-11-30, seconds after the meshlet
+/// collector's first bind). Until the table is per group, the collectors are refused again as
+/// in 0.1.4.2, and their pipelines are dropped.
+fn collect_triangles_uav_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COLLECT_TRIANGLES").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -2242,7 +2265,9 @@ impl<'a> Lower<'a> {
             // collectors declare every dword) keeps the dwords the translation adds - the
             // exchange's, the wave-base counter, the console waves' meeting table - in the
             // counter UAV, whose first dwords hold the meetings' tallies and that counter.
-            table_uav = s.lds_dwords >= HOST_LDS_DWORDS;
+            // Off by default: that buffer is one for the process, so every thread group of a
+            // dispatch would share the counter and the table (`collect_triangles_uav_on`).
+            table_uav = s.lds_dwords >= HOST_LDS_DWORDS && collect_triangles_uav_on();
             let mut extras = MEET_TABLE_DWORD;
             // Where the next `n` dwords of the translation's own go, and their first number.
             let mut place = |lds: &mut u32, n: u32| -> u32 {
@@ -3243,6 +3268,12 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         let round_modes = round16::block_entries(p);
+        // The host group has 32 KiB of LDS. A program whose own LDS is all of it has nowhere
+        // for the counter and the table the translation adds: with the counter UAV off (the
+        // default, `collect_triangles_uav_on`) it is refused here, as before 0.1.5.
+        if self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, "LDS past the host's 32 KiB"));
+        }
         // The face-relocation path's meetings are LDS dwords of their own: a program that
         // declares all of the host group's 32 KiB has nowhere for them (the triangle clip's
         // collectors keep theirs in the counter UAV instead, `table_uav`).

@@ -11850,8 +11850,12 @@ struct DefragCounter {
 
 /// Bytes of the face-relocation counter buffer: the three tallies (`log_defrag_counters`
 /// reads them at exit), then the dwords a translation that cannot use LDS keeps there - the
-/// triangle clip's collectors' wave-base counter and meetings' table (`docs/collect-triangles.md`,
-/// up to 4 + 9 * 113 dwords for a 1024-thread group).
+/// triangle clip's collectors' wave-base counter and meetings' table
+/// (`docs/collect-triangles.md`: 4 + 9 * (group / 64) dwords, 148 for a 1024-thread group).
+///
+/// One buffer for the process is enough for the tallies and for one group's table, but not for
+/// the many groups of a collector dispatch: that is why the UAV path is off by default
+/// (`VICTORY_COLLECT_TRIANGLES=1` opts in, see `docs/collect-triangles.md`).
 const DEFRAG_COUNTER_BYTES: u64 = 4096;
 
 static DEFRAG_COUNTER: Mutex<Option<DefragCounter>> = Mutex::new(None);

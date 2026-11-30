@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.3-dev",
+    [string]$Version = "0.1.7-pre",
     [switch]$IncludeDeps
 )
 

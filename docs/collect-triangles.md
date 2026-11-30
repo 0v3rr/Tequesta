@@ -1,5 +1,24 @@
 # The triangle clip's collector: meeting table in the counter UAV
 
+## Off by default (0.1.7-pre)
+
+The counter UAV (`SLOT_MEET`) is **one buffer for the whole process**: its dwords past the
+three tallies hold the wave-base counter and the meeting table of a single group. A collector
+dispatch has many thread groups, and they all share those dwords, so one group's zeroing,
+exchange or meeting overwrites another's. A group can then wait on a meeting that another
+group has already spent: the card spins until Windows removes it (`0x887A0006`).
+
+The reports show it directly. In `issue #4` the meshlet collector
+(`CS_CollectTriangles_Meshlets`, `6b82bc7d22016cb5`) is bound for the first time at
+`07:49:12.399`, its host pipeline is made at `07:49:12.416`, and the device is removed at
+`07:49:19.448` - 7.0 s later. The same report repeats it at `08:41:26.578` → crash 6.5 s
+later. `issue #6` translates and makes the same pipeline at `10:44:13`/`10:44:16`, then runs
+out of command-list memory (`0x8007000E`) at `10:44:58`.
+
+Until the table is allocated per group, the collectors are refused again as in 0.1.4.2:
+`VICTORY_COLLECT_TRIANGLES=1` opts the UAV path back in for an experiment, and the shader
+cache key includes that switch (`host_settings`), so old translations are not served.
+
 The two programs left refused on a 32-lane host are the triangle clip's collectors
 (`vfx_triangleClip:CS_CollectTriangles_cb481f38`, `#6832a9da15c2e584`, and
 `CS_CollectTriangles_Meshlets_cb481f38`, `#6b82bc7d22016cb5`): groups of 1024

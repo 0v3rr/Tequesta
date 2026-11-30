@@ -369,7 +369,10 @@ mod tests {
     fn a_fourth_version_number_is_newer() {
         assert!(parse_ver("v0.1.4.2") > parse_ver("0.1.4.1"));
         assert!(parse_ver("0.1.4.1") > parse_ver("0.1.4"));
-        assert!(parse_ver("0.1.4.2") > parse_ver("TEQUESTA_VERSION"));
+        // A pre-release reads as its four numbers (`0.1.7-pre` is 0.1.7.0); GitHub's
+        // `/releases/latest` is what keeps it from being offered, not the parser.
+        assert_eq!(parse_ver("v0.1.7-pre"), [0, 1, 7, 0]);
+        assert!(parse_ver("v0.1.7-pre") > parse_ver("0.1.6"));
         assert_eq!(parse_ver("v0.2"), [0, 2, 0, 0]);
         assert_eq!(parse_ver("0.1.4.1-dev.20261129.abc"), [0, 1, 4, 1]);
         assert_eq!(parse_ver(""), [0, 0, 0, 0]);
