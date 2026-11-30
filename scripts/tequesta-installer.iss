@@ -1,6 +1,6 @@
 #define MyAppName "Tequesta"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.7-pre"
+  #define MyAppVersion "0.1.7"
 #endif
 #define MyAppPublisher "Tequesta"
 #define MyAppExeName "Tequesta.exe"

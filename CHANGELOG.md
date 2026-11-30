@@ -1,8 +1,6 @@
 # Changelog
 
-## 0.1.7-pre
-
-*Pre-release. The updater's `/releases/latest` does not return pre-releases, so 0.1.6 installs stay on 0.1.6 until this is marked a full release.*
+## 0.1.7
 
 ### Fixed
 

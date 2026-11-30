@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "tequesta-launcher"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3014,7 +3014,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "victory"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "victory-core"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "serde",
@@ -3044,11 +3044,11 @@ dependencies = [
 
 [[package]]
 name = "victory-formats"
-version = "0.1.7-pre"
+version = "0.1.7"
 
 [[package]]
 name = "victory-game"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -3056,7 +3056,7 @@ dependencies = [
 
 [[package]]
 name = "victory-gpu"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "victory-hle"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "opus-pure",
  "tempfile",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "victory-loader"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pe"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pipeline"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "victory-shader"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -3744,7 +3744,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.7-pre"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",

@@ -1,6 +1,6 @@
 # The triangle clip's collector: meeting table in the counter UAV
 
-## Off by default (0.1.7-pre)
+## Off by default (0.1.7)
 
 The counter UAV (`SLOT_MEET`) is **one buffer for the whole process**: its dwords past the
 three tallies hold the wave-base counter and the meeting table of a single group. A collector

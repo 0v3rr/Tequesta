@@ -112,6 +112,12 @@ When opening an issue, include your GPU, Windows version (10/11), Tequesta versi
 
 ---
 
+## Release Channels
+
+- **Sensitive runtime changes ship first as a pre-release** (`vX.Y.Z-pre`). GitHub marks it as a pre-release, so the launcher's `/releases/latest` does not return it and existing installs stay on the current full release.
+- **After positive reports, the same code becomes a full release** (`vX.Y.Z`) and reaches the updater.
+- The pre-release stays available as an archive, with the same assets.
+
 ## Documentation
 
 * [foxhound Base README](docs/README-foxhound.md)
