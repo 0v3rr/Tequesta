@@ -10,8 +10,21 @@
 //! [`crate::watch`] (`on_write`, the first in the process), which opens a
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
+//!
+//! The blocks go with AVX2 (`vpmaskmovd` and the like) where the processor
+//! has it, and a dword or a byte at a time through [`copy`] where it has
+//! not: the same bytes, and the same failure where title memory is not
+//! there.
 
 use std::sync::OnceLock;
+
+/// Whether the processor has AVX2, which the blocks below use: asked once,
+/// as these are the copies of every frame. Without it the scalar copies do
+/// the same work, a dword or a byte at a time.
+fn avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
 
 std::arch::global_asm!(
     ".globl victory_safe_copy",
@@ -206,7 +219,41 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     assert!(bits.len() >= records.div_ceil(64));
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    unsafe {
+        if avx2() {
+            victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0
+        } else {
+            changed_scalar(title, seen, records, bits)
+        }
+    }
+}
+
+/// [`changed`] without AVX2: each record of title memory is read through
+/// [`copy`] (`rep movsb`), so a page that is not there fails it where the
+/// AVX2 load would; those before it are done, and the others stay as they
+/// were.
+///
+/// # Safety
+/// [`changed`]'s.
+unsafe fn changed_scalar(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
+    assert!(bits.len() >= records.div_ceil(64));
+    for record in 0..records {
+        let at = record * 32;
+        let mut there = [0u8; 32];
+        // SAFETY: title memory is read through `copy`, which fails where a
+        // page is not there; `there`, `seen` and `bits` are ours.
+        unsafe {
+            if !copy(there.as_mut_ptr(), title.add(at), 32) {
+                return false;
+            }
+            let last = std::slice::from_raw_parts_mut(seen.add(at), 32);
+            if last[..] != there[..] {
+                last.copy_from_slice(&there);
+                bits[record / 64] |= 1 << (record % 64);
+            }
+        }
+    }
+    true
 }
 
 /// What [`merge`] did.
@@ -276,7 +323,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
+                let stuck = merge_blocks(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -285,7 +332,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            let stuck = unsafe { merge_blocks(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -302,11 +349,95 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
     out
 }
 
+/// [`merge`]'s blocks: by AVX2 where the processor has it, and by the
+/// scalar copies where it has not. The blocks left when title memory could
+/// not be read or written (0: all done), as [`victory_safe_merge`].
+///
+/// # Safety
+/// [`merge`]'s, for `blocks * 32` bytes.
+unsafe fn merge_blocks(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: &mut [u64; 2]) -> usize {
+    if avx2() {
+        // SAFETY: title memory and ours, as the caller's; a fault leaves
+        // through the failing exit ([`failing_exit`]).
+        unsafe { victory_safe_merge(title, now, held, blocks, counts) }
+    } else {
+        // SAFETY: as above.
+        unsafe { merge_blocks_scalar(title, now, held, blocks, counts) }
+    }
+}
+
+/// [`merge_blocks`] without AVX2: each block of `now` that differs from
+/// `held` is put over title memory as the AVX2 blend does, a byte of `now`
+/// where it differs from `held` and the byte of title memory elsewhere, as
+/// whole dwords and only where the dword then differs from title memory;
+/// `held` takes `now`. Title memory is read and written through [`copy`],
+/// so a page that is not there returns the blocks left (this one on), as
+/// the AVX2 loads and stores do, and the counts are those of the blocks
+/// done.
+///
+/// # Safety
+/// [`merge`]'s, for `blocks * 32` bytes.
+unsafe fn merge_blocks_scalar(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: &mut [u64; 2]) -> usize {
+    for block in 0..blocks {
+        let at = block * 32;
+        let (mut new, mut old) = ([0u8; 32], [0u8; 32]);
+        // SAFETY: inside the three stretches (the caller's). `now` is read
+        // once, as the AVX2 load reads it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr(), 32);
+            std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr(), 32);
+        }
+        if new == old {
+            continue;
+        }
+        // The block of title memory, read once, as the AVX2 load does.
+        let mut there = [0u8; 32];
+        // SAFETY: title memory is read through `copy`, which fails where a
+        // page is not there.
+        if !unsafe { copy(there.as_mut_ptr(), title.add(at), 32) } {
+            return blocks - block;
+        }
+        let mut stored = 0u64;
+        for dword in 0..8 {
+            let d = dword * 4;
+            let mut merged = [0u8; 4];
+            for (byte, to) in merged.iter_mut().enumerate() {
+                let i = d + byte;
+                *to = if new[i] != old[i] { new[i] } else { there[i] };
+            }
+            if merged[..] != there[d..d + 4] {
+                // SAFETY: `merged` is ours; title memory's dword is written
+                // through `copy`, which fails where it cannot be.
+                if !unsafe { copy(title.add(at + d), merged.as_ptr(), 4) } {
+                    return blocks - block;
+                }
+                stored += 1;
+            }
+        }
+        counts[0] += 1;
+        counts[1] += stored;
+        // SAFETY: inside the two stretches.
+        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), held.add(at), 32) };
+    }
+    0
+}
+
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        if avx2() { differ_avx2(a, b, len) } else { differ_scalar(a, b, len) }
+    }
+}
+
+/// [`differ`] with AVX2.
+///
+/// # Safety
+/// [`differ`]'s, and the processor has AVX2.
+unsafe fn differ_avx2(a: *const u8, b: *const u8, len: usize) -> bool {
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
     /// # Safety
     /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
@@ -337,6 +468,31 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
     (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
 }
 
+/// [`differ`] without AVX2: the bytes a machine word at a time, then one by
+/// one.
+///
+/// # Safety
+/// [`differ`]'s.
+unsafe fn differ_scalar(a: *const u8, b: *const u8, len: usize) -> bool {
+    let mut at = 0;
+    while at + 8 <= len {
+        // SAFETY: the eight bytes of both at `at`.
+        let (x, y) = unsafe { (a.add(at).cast::<u64>().read_unaligned(), b.add(at).cast::<u64>().read_unaligned()) };
+        if x != y {
+            return true;
+        }
+        at += 8;
+    }
+    while at < len {
+        // SAFETY: the byte of both at `at`.
+        if unsafe { a.add(at).read_volatile() != b.add(at).read_volatile() } {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
 /// is aligned) and not a byte beside them: other threads may be writing
 /// those. At the ends, single bytes of a dword only partly in the stretch.
@@ -346,6 +502,22 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
 /// As [`copy`]'s.
 pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     assert_eq!(was.len(), now.len());
+    // SAFETY: the caller's; a fault leaves through the failing exit
+    // ([`failing_exit`]).
+    unsafe {
+        if avx2() {
+            put_changed_avx2(dst, was, now)
+        } else {
+            put_changed_scalar(dst, was, now)
+        }
+    }
+}
+
+/// [`put_changed`] with the AVX2 masked stores of [`victory_safe_put`].
+///
+/// # Safety
+/// [`put_changed`]'s.
+unsafe fn put_changed_avx2(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     let n = now.len();
     let head = dst.addr().wrapping_neg() & 3;
     let head = head.min(n);
@@ -357,22 +529,74 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
         // leave through the failing exit.
         all &= unsafe { victory_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 };
     }
-    let single = |from: usize, to: usize| {
-        let mut all = true;
-        let mut i = from;
-        while i < to {
-            // A whole aligned dword, or the bytes there are of one.
-            let len = (4 - (dst.addr() + i) % 4).min(to - i);
-            if was[i..i + len] != now[i..i + len] {
-                // SAFETY: inside the stretch.
-                all &= unsafe { copy(dst.add(i), now[i..].as_ptr(), len) };
+    all &= unsafe { put_single(dst, was, now, 0, head) };
+    all &= unsafe { put_single(dst, was, now, tail, n) };
+    all
+}
+
+/// [`put_changed`] without AVX2: the same dwords, a [`copy`] at a time, so
+/// a page that could not be written fails it where the AVX2 masked store
+/// would (and those before it may have been put).
+///
+/// # Safety
+/// [`put_changed`]'s.
+unsafe fn put_changed_scalar(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
+    let n = now.len();
+    let head = dst.addr().wrapping_neg() & 3;
+    let head = head.min(n);
+    let blocks = (n - head) / 32;
+    let tail = head + blocks * 32;
+    let mut all = true;
+    if blocks > 0 {
+        // SAFETY: the two slices hold the blocks; the destination's faults
+        // leave through the failing exit.
+        all &= unsafe { put_whole_dwords(dst.add(head), &was[head..tail], &now[head..tail]) };
+    }
+    all &= unsafe { put_single(dst, was, now, 0, head) };
+    all &= unsafe { put_single(dst, was, now, tail, n) };
+    all
+}
+
+/// The whole dwords of `now` that differ from `was`, over `dst` (aligned to
+/// four), a [`copy`] at a time; false where one could not be written, with
+/// those after it left.
+///
+/// # Safety
+/// As [`copy`]'s; `dst` is aligned to four and the slices hold whole dwords.
+unsafe fn put_whole_dwords(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
+    assert_eq!(was.len(), now.len());
+    assert!(now.len().is_multiple_of(4));
+    let mut i = 0;
+    while i < now.len() {
+        if was[i..i + 4] != now[i..i + 4] {
+            // SAFETY: inside the stretch.
+            if !unsafe { copy(dst.add(i), now[i..].as_ptr(), 4) } {
+                return false;
             }
-            i += len;
         }
-        all
-    };
-    all &= single(0, head);
-    all &= single(tail, n);
+        i += 4;
+    }
+    true
+}
+
+/// `[from, to)` of `now` over `dst` where it differs from `was`, in the
+/// bytes a dword does not allow at an end, a [`copy`] at a time; false where
+/// one could not be written.
+///
+/// # Safety
+/// As [`copy`]'s.
+unsafe fn put_single(dst: *mut u8, was: &[u8], now: &[u8], from: usize, to: usize) -> bool {
+    let mut all = true;
+    let mut i = from;
+    while i < to {
+        // A whole aligned dword, or the bytes there are of one.
+        let len = (4 - (dst.addr() + i) % 4).min(to - i);
+        if was[i..i + len] != now[i..i + len] {
+            // SAFETY: inside the stretch.
+            all &= unsafe { copy(dst.add(i), now[i..].as_ptr(), len) };
+        }
+        i += len;
+    }
     all
 }
 
@@ -729,6 +953,174 @@ mod tests {
                 assert!(unsafe { differ(a.as_ptr(), b.as_ptr(), len) }, "{len} {at}");
             }
         }
+    }
+
+    /// The scalar copies do as the AVX2 ones: the same bytes at every
+    /// alignment, the same records, the same counts and the same answers.
+    /// Called directly, so the path is covered on a processor with AVX2 too.
+    #[test]
+    fn scalar_paths_do_as_the_avx2_ones() {
+        assert!(on());
+        // put: every alignment and length, the same bytes as the AVX2 put.
+        let (avx, scalar) = (Pages::new(1 << 14), Pages::new(1 << 14));
+        let n = 1000;
+        for at in [0usize, 1, 2, 3, 4, 13, 31] {
+            let was: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            for step in [1usize, 3, 16, 97] {
+                let mut now = was.clone();
+                for i in (0..n).step_by(step) {
+                    now[i] ^= 0xA5;
+                }
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(avx.0, 0xCC, avx.1);
+                    std::ptr::write_bytes(scalar.0, 0xCC, scalar.1);
+                    assert!(put_changed(avx.0.add(at), &was, &now));
+                    assert!(put_changed_scalar(scalar.0.add(at), &was, &now));
+                    let left = std::slice::from_raw_parts(avx.0, avx.1);
+                    let right = std::slice::from_raw_parts(scalar.0, scalar.1);
+                    assert_eq!(left, right, "put {at} {step}");
+                }
+            }
+        }
+        // changed: the same bits and the same last-seen records.
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        let records: usize = (3 << 12) / 32;
+        // SAFETY: inside the allocation.
+        let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
+        let mut left_seen = title.clone();
+        for r in [0usize, 1, 63, 64, 200, 383] {
+            left_seen[r * 32 + r % 32] ^= 0x11;
+        }
+        let mut right_seen = left_seen.clone();
+        let mut left_bits = vec![0u64; records.div_ceil(64)];
+        let mut right_bits = vec![0u64; records.div_ceil(64)];
+        // SAFETY: inside the allocation; the vectors are ours.
+        unsafe {
+            assert!(changed(pages.0, left_seen.as_mut_ptr(), records, &mut left_bits));
+            assert!(changed_scalar(pages.0, right_seen.as_mut_ptr(), records, &mut right_bits));
+        }
+        assert_eq!(left_bits, right_bits);
+        assert_eq!(left_seen, right_seen);
+        assert_eq!(left_seen, title);
+        // differ: the same answer wherever a difference is.
+        for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 64, 129] {
+            let a = vec![4u8; len];
+            let b = a.clone();
+            // SAFETY: the vectors' bytes.
+            assert_eq!(unsafe { differ(a.as_ptr(), b.as_ptr(), len) }, unsafe { differ_scalar(a.as_ptr(), b.as_ptr(), len) });
+            for at in 0..len {
+                let mut b = a.clone();
+                b[at] = 5;
+                // SAFETY: as above.
+                assert!(unsafe { differ(a.as_ptr(), b.as_ptr(), len) }, "differ {len} {at}");
+                assert!(unsafe { differ_scalar(a.as_ptr(), b.as_ptr(), len) }, "scalar differ {len} {at}");
+            }
+        }
+        // merge: the same title memory, counts and held, block-aligned.
+        let (avx, scalar) = (Pages::new(1 << 13), Pages::new(1 << 13));
+        let mut seed = 9u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..400u32 {
+            let base: Vec<u8> = (0..8192).map(|_| random() as u8).collect();
+            let mut now = base.clone();
+            let mut held = base.clone();
+            for _ in 0..random() % 16 {
+                let i = random() as usize % 8192;
+                now[i] = random() as u8;
+                let j = random() as usize % 8192;
+                held[j] = random() as u8;
+            }
+            let mut left_held = held.clone();
+            let mut right_held = held.clone();
+            let mut left_counts = [0u64; 2];
+            let mut right_counts = [0u64; 2];
+            // SAFETY: inside the allocations and the vectors.
+            let (left_stuck, right_stuck) = unsafe {
+                std::ptr::copy_nonoverlapping(base.as_ptr(), avx.0, 8192);
+                std::ptr::copy_nonoverlapping(base.as_ptr(), scalar.0, 8192);
+                (
+                    merge_blocks(avx.0, now.as_ptr(), left_held.as_mut_ptr(), 256, &mut left_counts),
+                    merge_blocks_scalar(scalar.0, now.as_ptr(), right_held.as_mut_ptr(), 256, &mut right_counts),
+                )
+            };
+            assert_eq!(left_stuck, right_stuck);
+            assert_eq!(left_counts, right_counts);
+            assert_eq!(left_held, right_held);
+            // SAFETY: inside the allocations.
+            let (left, right) = unsafe {
+                (std::slice::from_raw_parts(avx.0, 8192), std::slice::from_raw_parts(scalar.0, 8192))
+            };
+            assert_eq!(left, right, "merge round {round}");
+        }
+    }
+
+    /// The scalar copies fail where the AVX2 ones do: on a page that is not
+    /// there, with what lies before it done.
+    #[test]
+    fn scalar_paths_fail_on_missing_pages() {
+        assert!(on());
+        // put_changed_scalar: a dword on a page that is not there fails the
+        // put, and the dwords before it are put.
+        let pages = Pages::new(2 << 12);
+        // SAFETY: our allocation.
+        unsafe { std::ptr::write_bytes(pages.0, 0, pages.1) };
+        let was = vec![0u8; 8192];
+        let mut now = was.clone();
+        now[0] = 1;
+        now[4096] = 2;
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        // SAFETY: as above; the second page is not there.
+        assert!(!unsafe { put_changed_scalar(pages.0, &was, &now) });
+        // SAFETY: the first page.
+        assert_eq!(unsafe { std::slice::from_raw_parts(pages.0, 4096) }[0], 1);
+
+        // changed_scalar: a record on a page that is not there fails the
+        // read, and those before it get their bits.
+        let pages = Pages::new(2 << 12);
+        pages.fill();
+        // SAFETY: inside the allocation.
+        let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
+        let mut seen = title.clone();
+        seen[0] ^= 1;
+        seen[100 * 32] ^= 1;
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        let mut bits = vec![0u64; 256 / 64];
+        // SAFETY: as above; the second page is not there.
+        assert!(!unsafe { changed_scalar(pages.0, seen.as_mut_ptr(), 256, &mut bits) });
+        assert_eq!(bits[0] & 1, 1);
+        assert_eq!(bits[1] >> (100 - 64) & 1, 1);
+        assert_eq!(bits[2] | bits[3], 0);
+        assert_eq!(seen[..4096], title[..4096]);
+
+        // merge_blocks_scalar: a block on a page that is not there is left,
+        // and the blocks before it are put.
+        let pages = Pages::new(2 << 12);
+        // SAFETY: our allocation.
+        unsafe { std::ptr::write_bytes(pages.0, 0, pages.1) };
+        let mut now = vec![0u8; 8192];
+        let mut held = now.clone();
+        now[0] = 7;
+        now[4096] = 9;
+        let mut counts = [0u64; 2];
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        // SAFETY: as above; the second page is not there.
+        let left = unsafe { merge_blocks_scalar(pages.0, now.as_ptr(), held.as_mut_ptr(), 256, &mut counts) };
+        assert_eq!(left, 128);
+        // SAFETY: the first page.
+        assert_eq!(unsafe { std::slice::from_raw_parts(pages.0, 4096) }[0], 7);
+        assert_eq!(held[0], 7);
+        assert_eq!(held[4096], 0);
+        assert_eq!(counts, [1, 1]);
     }
 
     /// What the copies cost (ignored: a measurement): 64 KiB pieces of
