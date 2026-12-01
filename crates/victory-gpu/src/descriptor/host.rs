@@ -3540,6 +3540,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.quick_is(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3779,6 +3780,12 @@ impl HostHeap {
         {
             batch.flush(self);
         }
+        // A slot not marked queued (by [`QueueMarks`], without the queue's
+        // lock) and written now with no texture view: nothing can change in
+        // the queue.
+        if !texture && self.queued(index) == Some(false) {
+            return;
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -3907,7 +3914,9 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture_inner(index, texture, seen, crate::frame::current(), batch.as_deref_mut());
+        if texture || self.queued(index) != Some(false) {
+            self.queue_texture_inner(index, texture, seen, crate::frame::current(), batch.as_deref_mut());
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -4567,6 +4576,11 @@ impl HostHeap {
             && let Some(view) = view_at(i, generation)
         {
             return Some(view);
+        }
+        // A record that holds no view, in a slot that shows none, outside a
+        // draw: nothing to make and nothing to take out (no slot's lock).
+        if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
+            return None;
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
