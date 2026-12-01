@@ -1110,7 +1110,7 @@ fn create() -> anyhow::Result<Host> {
             .ok();
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1127,7 +1127,17 @@ fn create() -> anyhow::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
-        })
+        };
+        // The UMD's version, the one a crash in the driver's own compiler
+        // names: a new driver is often the fix, and the report had no way to
+        // say which one the run was on (`Host::driver`).
+        let driver = host.driver();
+        tracing::info!(
+            version = %driver_version(driver),
+            raw = %format!("{driver:#x}"),
+            "host driver (UMD)"
+        );
+        Ok(host)
     }
 }
 
@@ -1138,6 +1148,22 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+}
+
+/// The UMD version as its four 16-bit parts (`31.0.15.5222`), as DXGI packs
+/// `DXGI_ADAPTER_DESC::DriverVersion`; `unknown` when DXGI does not report one.
+fn driver_version(version: i64) -> String {
+    if version == 0 {
+        return "unknown".to_owned();
+    }
+    let v = version as u64;
+    format!(
+        "{}.{}.{}.{}",
+        (v >> 48) & 0xffff,
+        (v >> 32) & 0xffff,
+        (v >> 16) & 0xffff,
+        v & 0xffff
+    )
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -1164,6 +1190,15 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The driver's version is the four 16-bit numbers DXGI packs, and 0
+    /// (not reported) is said as such.
+    #[test]
+    fn the_driver_version_is_read_as_four_numbers() {
+        let version = ((31u64 << 48) | (15u64 << 16) | 5222) as i64;
+        assert_eq!(super::driver_version(version), "31.0.15.5222");
+        assert_eq!(super::driver_version(0), "unknown");
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
