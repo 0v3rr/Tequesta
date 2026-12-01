@@ -14,15 +14,15 @@ use std::sync::mpsc;
 use eframe::egui;
 
 use config::{
-    CONSOLE_VAR, LauncherConfig, PRESETS, PRESET_VAR, S_RES_VAR, SETTINGS_DEFS, SettingTab,
-    VictorySettings, X_RES_VAR,
+    CONSOLE_VAR, LauncherConfig, PRESETS, PRESET_VAR, ReleaseChannel, S_RES_VAR, SETTINGS_DEFS,
+    SettingTab, VictorySettings, X_RES_VAR,
 };
 use deps::{DepsStatus, DownloadEvent, detect_deps, spawn_download_fidelityfx, spawn_download_streamline};
 use launch::{GameEvent, LaunchControl, PreloadPhase, build_launch_env, resolve_runtime_exe, spawn_runtime};
 use theme::{AMBER, BG, BORDER, CORAL, HEADER_BG, MUTED, RED, ROW_HL, TEAL, WHITE, draw_sunset_bar, section_card, vice_badge};
 use updater::{
-    DevBuildAction, ReleaseInfo, UpdateEvent, detect_repo_dir, resolve_github_repo,
-    spawn_apply_binary_update, spawn_check_release, spawn_dev_action,
+    DevBuildAction, ReleaseInfo, ReleaseRelation, UpdateEvent, detect_repo_dir,
+    resolve_github_repo, spawn_apply_binary_update, spawn_check_release, spawn_dev_action,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,7 +233,7 @@ impl TequestaApp {
         let (tx, rx) = mpsc::channel();
         self.upd_busy = true;
         self.upd_rx = Some(rx);
-        spawn_check_release(self.github_repo.clone(), tx);
+        spawn_check_release(self.github_repo.clone(), self.cfg.release_channel, tx);
     }
 
     fn run_dev_action(&mut self, action: DevBuildAction) {
@@ -383,11 +383,24 @@ impl TequestaApp {
                         done = true;
                         match res {
                             Ok(info) => {
-                                if info.is_newer {
-                                    self.status_msg = format!("Update available: {}", info.tag);
+                                self.status_msg = if info.is_downgrade() {
+                                    format!(
+                                        "Downgrade available: {} -> {}",
+                                        info.installed_tag, info.tag
+                                    )
+                                } else if info.actionable() {
+                                    if info.channel.is_pre_release() {
+                                        format!("Pre-release available: {}", info.tag)
+                                    } else {
+                                        format!("Update available: {}", info.tag)
+                                    }
                                 } else {
-                                    self.status_msg = format!("Up to date ({}).", info.tag);
-                                }
+                                    format!(
+                                        "Up to date on {} ({}).",
+                                        info.channel.label(),
+                                        info.tag
+                                    )
+                                };
                                 self.latest_release = Some(info);
                             }
                             Err(e) => {
@@ -533,14 +546,22 @@ impl eframe::App for TequestaApp {
                                     .size(20.0),
                             );
                             vice_badge(ui, concat!("v", env!("TEQUESTA_VERSION")), TEAL);
+                            if self.cfg.release_channel.is_pre_release() {
+                                vice_badge(ui, "PRE-RELEASE", AMBER);
+                            }
                             if self.repo_dir.is_some() {
                                 vice_badge(ui, "DEV REPO", AMBER);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if let Some(rel) = &self.latest_release {
-                                    if rel.is_newer {
-                                        vice_badge(ui, &format!("UPDATE {}", rel.tag), CORAL);
-                                    }
+                                if let Some(rel) = &self.latest_release
+                                    && rel.actionable()
+                                {
+                                    let (label, color) = if rel.is_downgrade() {
+                                        (format!("DOWNGRADE {}", rel.tag), AMBER)
+                                    } else {
+                                        (format!("UPDATE {}", rel.tag), CORAL)
+                                    };
+                                    vice_badge(ui, &label, color);
                                 }
                             });
                         });
@@ -884,26 +905,83 @@ impl eframe::App for TequestaApp {
                 Tab::Updates => {
                     section_card(ui, "BINARY RELEASE UPDATES (GITHUB)", |ui| {
                         ui.horizontal(|ui| {
+                            ui.label("Channel:");
+                            for (channel, label) in [
+                                (ReleaseChannel::Stable, "STABLE"),
+                                (ReleaseChannel::PreRelease, "PRE-RELEASE"),
+                            ] {
+                                let active = self.cfg.release_channel == channel;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .color(if active { TEAL } else { WHITE })
+                                        .strong(),
+                                )
+                                .min_size(egui::Vec2::new(120.0, 24.0))
+                                .fill(if active { ROW_HL } else { BG })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if active { TEAL } else { BORDER },
+                                ));
+                                if ui.add_enabled(!self.upd_busy, btn).clicked() && !active {
+                                    self.cfg.release_channel = channel;
+                                    let _ = self.cfg.save();
+                                    self.latest_release = None;
+                                    self.push_log(format!(
+                                        "Update channel set to {}.",
+                                        channel.label()
+                                    ));
+                                    self.status_msg = format!("Update channel: {}", channel.label());
+                                    self.check_updates();
+                                }
+                            }
+                        });
+                        if self.cfg.release_channel.is_pre_release() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pre-releases ship sensitive runtime changes first and can \
+                                     break. Stable installs full releases only.",
+                                )
+                                .color(AMBER)
+                                .size(11.0),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                             ui.label(format!("Repository: {}", self.github_repo));
-                            if ui.add_enabled(!self.upd_busy, egui::Button::new("Check Updates")).clicked() {
+                            if ui
+                                .add_enabled(!self.upd_busy, egui::Button::new("Check Updates"))
+                                .clicked()
+                            {
                                 self.check_updates();
                             }
-                            if let Some(rel) = self.latest_release.clone() {
-                                if rel.is_newer {
-                                    if ui
-                                        .add_enabled(
-                                            !self.upd_busy,
-                                            egui::Button::new(
-                                                egui::RichText::new(format!("Install {}", rel.tag)).color(TEAL),
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        let (tx, rx) = mpsc::channel();
-                                        self.upd_busy = true;
-                                        self.upd_rx = Some(rx);
-                                        spawn_apply_binary_update(rel, self.exe_path.clone(), tx);
-                                    }
+                            if let Some(rel) = self.latest_release.clone()
+                                && rel.actionable()
+                            {
+                                let (verb, color) = if rel.is_downgrade() {
+                                    ("Downgrade to", AMBER)
+                                } else if rel.relation == ReleaseRelation::Different {
+                                    ("Switch to", AMBER)
+                                } else {
+                                    ("Install", TEAL)
+                                };
+                                let response = ui
+                                    .add_enabled(
+                                        !self.upd_busy,
+                                        egui::Button::new(
+                                            egui::RichText::new(format!("{verb} {}", rel.tag))
+                                                .color(color),
+                                        ),
+                                    )
+                                    .on_hover_text(if rel.is_downgrade() {
+                                        "Replaces the installed pre-release with the older stable build."
+                                    } else {
+                                        "Downloads the release and restarts the launcher."
+                                    });
+                                if response.clicked() {
+                                    let (tx, rx) = mpsc::channel();
+                                    self.upd_busy = true;
+                                    self.upd_rx = Some(rx);
+                                    spawn_apply_binary_update(rel, self.exe_path.clone(), tx);
                                 }
                             }
                         });
