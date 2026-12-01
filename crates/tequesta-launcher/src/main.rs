@@ -200,6 +200,17 @@ impl TequestaApp {
             .repo_dir
             .clone()
             .unwrap_or_else(|| self.exe_dir.clone());
+        // Re-read the folder: files may have been added since the launcher started.
+        self.deps = detect_deps(&self.exe_dir, self.repo_dir.as_deref());
+        if let Some(dir) = &self.deps.streamline_dir
+            && !self.deps.dlss_missing.is_empty()
+        {
+            self.push_log(format!(
+                "DLSS stays off for this run: {} missing from {} (it would start, find no DLSS context and show a black screen). Use Download DLSS, or copy NVIDIA's files there.",
+                self.deps.dlss_missing.join(", "),
+                dir.display()
+            ));
+        }
         let (console, env_vars) =
             build_launch_env(&self.settings, &self.deps, &self.settings_path, &self.bindings_path, &self.exe_path);
         let (tx, rx) = mpsc::channel();
@@ -648,10 +659,23 @@ impl eframe::App for TequestaApp {
                             }
                             ui.add_space(12.0);
                             ui.label("DLSS / Streamline:");
-                            if self.deps.streamline_dir.is_some() {
+                            if self.deps.dlss_ready() {
                                 vice_badge(ui, "READY", TEAL);
                             } else {
-                                vice_badge(ui, "NOT INSTALLED", AMBER);
+                                if self.deps.streamline_dir.is_some() {
+                                    // Streamline is there but DLSS cannot start: say which file.
+                                    vice_badge(ui, "INCOMPLETE", AMBER);
+                                    ui.label(
+                                        egui::RichText::new(format!("missing {}", self.deps.dlss_missing.join(", ")))
+                                            .color(AMBER)
+                                            .size(11.0),
+                                    )
+                                    .on_hover_text(
+                                        "DLSS stays off until these files are added: without them Streamline loads but DLSS has no context, and the game showed a black screen.",
+                                    );
+                                } else {
+                                    vice_badge(ui, "NOT INSTALLED", AMBER);
+                                }
                                 if ui.add_enabled(!self.dl_busy, egui::Button::new("Download DLSS")).clicked() {
                                     let (tx, rx) = mpsc::channel();
                                     self.dl_busy = true;

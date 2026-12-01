@@ -917,6 +917,18 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlss_set_options = f!(abi::FEATURE_DLSS, c"slDLSSSetOptions", abi::SlDlssSetOptions);
         let ready = functions.dlss_optimal.is_some() && functions.dlss_set_options.is_some();
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
+        if !ready {
+            // Streamline said DLSS is supported (it asks the card), but NGX made no DLSS
+            // context: most often nvngx_dlss.dll is not in the Streamline folder. The
+            // title's upscaler was planned for DLSS, so its upscalings now draw nothing.
+            let model = plan.asked.dir.join("nvngx_dlss.dll");
+            tracing::error!(
+                folder = %plan.asked.dir.display(),
+                model_present = model.is_file(),
+                "DLSS Super Resolution did not start (no DLSS context from NGX){}: the picture stays black where DLSS was to upscale; add the file (`victory get-dlss`) or turn DLSS off in F1",
+                if model.is_file() { "" } else { ": nvngx_dlss.dll is missing from the Streamline folder" }
+            );
+        }
         DLSS_READY.store(ready, Release);
     }
     let mut queue = None;
