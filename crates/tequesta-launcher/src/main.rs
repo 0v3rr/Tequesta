@@ -4,6 +4,7 @@ mod bindings;
 mod config;
 mod crash;
 mod deps;
+mod hardware;
 mod launch;
 mod theme;
 mod updater;
@@ -15,8 +16,8 @@ use std::time::SystemTime;
 use eframe::egui;
 
 use config::{
-    CONSOLE_VAR, LauncherConfig, PRESETS, PRESET_VAR, ReleaseChannel, S_RES_VAR, SETTINGS_DEFS,
-    SettingTab, VictorySettings, X_RES_VAR,
+    CUSTOM_PRESET, LauncherConfig, PRESETS, PRESET_VAR, ReleaseChannel, VictorySettings,
+    SETTINGS_DEFS, SettingTab, preset_note,
 };
 use deps::{DepsStatus, DownloadEvent, detect_deps, spawn_download_fidelityfx, spawn_download_streamline};
 use launch::{GameEvent, LaunchControl, PreloadPhase, build_launch_env, resolve_runtime_exe, spawn_runtime};
@@ -30,6 +31,7 @@ use updater::{
 enum Tab {
     Play,
     Upscaling,
+    Display,
     Graphics,
     Controls,
     Updates,
@@ -44,6 +46,10 @@ struct TequestaApp {
     cfg: LauncherConfig,
     settings_path: PathBuf,
     settings: VictorySettings,
+    /// What the machine reports at start; None when detection failed.
+    hardware: hardware::Hardware,
+    /// The profile `victory_presets::recommend` gives this machine.
+    recommended: &'static str,
     bindings_path: PathBuf,
     bindings: bindings::KeyBindings,
     deps: DepsStatus,
@@ -114,7 +120,33 @@ impl TequestaApp {
         let repo_dir = detect_repo_dir(&cfg.repo_dir, &exe_dir);
         let github_repo = resolve_github_repo(repo_dir.as_deref());
         let settings_path = VictorySettings::settings_file_path(&exe_dir, repo_dir.as_deref());
-        let settings = VictorySettings::load(&settings_path);
+        let hardware = hardware::detect();
+        let recommended =
+            victory_presets::recommend(hardware.ram_bytes, hardware.vram_bytes, hardware.cores);
+        let loaded = VictorySettings::load_with_status(&settings_path, Some(hardware.cores));
+        let mut settings = loaded.settings;
+        let mut status_msg = "Ready.".to_owned();
+        // First launch: no file, or no preset in it. Following launches keep the
+        // user's settings and only show what was detected.
+        if !loaded.preset_recorded {
+            settings.apply_preset(recommended);
+            if let Err(e) = settings.save(&settings_path) {
+                status_msg = format!("Settings save error: {e}");
+            } else {
+                status_msg = format!(
+                    "Detected {}: applied the {} preset.",
+                    hardware.summary(),
+                    victory_presets::label(recommended)
+                );
+            }
+        } else if loaded.dropped_legacy {
+            // Old console keys and preset names are not written again.
+            let _ = settings.save(&settings_path);
+            status_msg = format!(
+                "Detected {}. Old Series settings migrated to PC presets.",
+                hardware.summary()
+            );
+        }
         let bindings_path = bindings::KeyBindings::file_path(&exe_dir, repo_dir.as_deref());
         let bindings = bindings::KeyBindings::load(&bindings_path);
         let deps = detect_deps(&exe_dir, repo_dir.as_deref());
@@ -128,10 +160,12 @@ impl TequestaApp {
             cfg,
             settings_path,
             settings,
+            hardware,
+            recommended,
             bindings_path,
             bindings,
             deps,
-            status_msg: "Ready.".to_owned(),
+            status_msg,
             game_running: false,
             preload_ui: None,
             launch_ctrl: LaunchControl::new(),
@@ -451,13 +485,9 @@ impl TequestaApp {
     }
 
     fn draw_settings_tab_inline(&mut self, ui: &mut egui::Ui, target_tab: SettingTab) {
-        let series_s = self.settings.get(CONSOLE_VAR) == "series-s";
         let mut changed = false;
         section_card(ui, "", |ui| {
             for def in SETTINGS_DEFS.iter().filter(|d| d.tab == target_tab) {
-                if (series_s && def.var == X_RES_VAR) || (!series_s && def.var == S_RES_VAR) {
-                    continue;
-                }
                 let current = self.settings.get(def.var).to_owned();
                 let shown = VictorySettings::display_label(def, &current);
                 ui.horizontal(|ui| {
@@ -491,15 +521,11 @@ impl TequestaApp {
     }
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui, target_tab: SettingTab) {
-        let series_s = self.settings.get(CONSOLE_VAR) == "series-s";
         let mut changed = false;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             section_card(ui, "", |ui| {
                 for def in SETTINGS_DEFS.iter().filter(|d| d.tab == target_tab) {
-                    if (series_s && def.var == X_RES_VAR) || (!series_s && def.var == S_RES_VAR) {
-                        continue;
-                    }
                     let current = self.settings.get(def.var).to_owned();
                     let shown = VictorySettings::display_label(def, &current);
 
@@ -582,6 +608,7 @@ impl eframe::App for TequestaApp {
                             for (t, label) in [
                                 (Tab::Play, "Play"),
                                 (Tab::Upscaling, "Upscaling & FG"),
+                                (Tab::Display, "Display & Window"),
                                 (Tab::Graphics, "Graphics"),
                                 (Tab::Controls, "Controls & HUD"),
                                 (Tab::Updates, "Updates & Build"),
@@ -654,27 +681,74 @@ impl eframe::App for TequestaApp {
                     ui.add_space(8.0);
                     section_card(ui, "PERFORMANCE PRESET", |ui| {
                         let active = self.settings.get(PRESET_VAR).to_owned();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for &(val, lbl) in PRESETS {
                                 let is_act = active == val;
+                                let shown = if val == self.recommended {
+                                    format!("{lbl} (RECOMMENDED)")
+                                } else {
+                                    lbl.to_owned()
+                                };
                                 let btn = egui::Button::new(
-                                    egui::RichText::new(lbl)
+                                    egui::RichText::new(shown)
                                         .color(if is_act { TEAL } else { WHITE })
                                         .strong(),
                                 )
-                                .min_size(egui::Vec2::new(160.0, 32.0))
+                                .min_size(egui::Vec2::new(150.0, 32.0))
                                 .fill(if is_act { ROW_HL } else { BG })
                                 .stroke(egui::Stroke::new(
                                     1.0_f32,
                                     if is_act { TEAL } else { BORDER },
                                 ));
-                                if ui.add(btn).clicked() {
+                                let response = ui.add(btn).on_hover_text(if val == CUSTOM_PRESET {
+                                    "Shown when a linked setting differs from the selected profile."
+                                } else {
+                                    preset_note(val)
+                                });
+                                if response.clicked() {
                                     self.settings.set(PRESET_VAR, val);
                                     self.save_all();
                                     self.status_msg = format!("Preset applied: {lbl}");
                                 }
                             }
                         });
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!("Detected: {}", self.hardware.summary()))
+                                .color(MUTED)
+                                .size(11.0),
+                        );
+                        ui.horizontal(|ui| {
+                            let auto = egui::Button::new(
+                                egui::RichText::new("AUTO-DETECT").color(AMBER).strong(),
+                            )
+                            .fill(BG)
+                            .stroke(egui::Stroke::new(1.0_f32, AMBER));
+                            if ui.add(auto).clicked() {
+                                self.settings.apply_preset(self.recommended);
+                                self.save_all();
+                                self.status_msg = format!(
+                                    "Auto-Detect applied the {} preset for {}.",
+                                    victory_presets::label(self.recommended),
+                                    self.hardware.summary()
+                                );
+                            }
+                            let note = if active == CUSTOM_PRESET {
+                                "Custom: a linked setting differs from the selected preset."
+                            } else {
+                                preset_note(&active)
+                            };
+                            ui.label(egui::RichText::new(note).color(MUTED).size(11.0));
+                        });
+                        if active == CUSTOM_PRESET {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pick Low, Medium, High or Ultra to return to a profile.",
+                                )
+                                .color(AMBER)
+                                .size(11.0),
+                            );
+                        }
                     });
 
                     ui.add_space(8.0);
@@ -793,8 +867,14 @@ impl eframe::App for TequestaApp {
                         }
 
                         if ui.button("Reset Settings").clicked() {
-                            self.settings = VictorySettings::reset(&self.settings_path);
-                            self.status_msg = "Settings reset to defaults.".to_owned();
+                            self.settings = VictorySettings::reset(&self.settings_path)
+                                .with_cores(Some(self.hardware.cores));
+                            self.settings.apply_preset(self.recommended);
+                            self.save_all();
+                            self.status_msg = format!(
+                                "Settings reset to the {} preset.",
+                                victory_presets::label(self.recommended)
+                            );
                         }
                     });
                     if let Some(tr) = self.preload_ui.clone() {
@@ -880,6 +960,7 @@ impl eframe::App for TequestaApp {
                     }
                 }
                 Tab::Upscaling => self.draw_settings_tab(ui, SettingTab::Upscaling),
+                Tab::Display => self.draw_settings_tab(ui, SettingTab::Display),
                 Tab::Graphics => self.draw_settings_tab(ui, SettingTab::Graphics),
                 Tab::Controls => {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1296,7 +1377,17 @@ fn main() -> eframe::Result<()> {
         let cfg = LauncherConfig::load();
         let repo_dir = detect_repo_dir(&cfg.repo_dir, &exe_dir);
         let settings_path = VictorySettings::settings_file_path(&exe_dir, repo_dir.as_deref());
-        let settings = VictorySettings::load(&settings_path);
+        let hardware = hardware::detect();
+        let recommended =
+            victory_presets::recommend(hardware.ram_bytes, hardware.vram_bytes, hardware.cores);
+        let loaded = VictorySettings::load_with_status(&settings_path, Some(hardware.cores));
+        let mut settings = loaded.settings;
+        if !loaded.preset_recorded {
+            settings.apply_preset(recommended);
+            let _ = settings.save(&settings_path);
+        } else if loaded.dropped_legacy {
+            let _ = settings.save(&settings_path);
+        }
         let bindings_path = bindings::KeyBindings::file_path(&exe_dir, repo_dir.as_deref());
         let deps = detect_deps(&exe_dir, repo_dir.as_deref());
         let game_exe = PathBuf::from(cfg.game_exe.trim());
