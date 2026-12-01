@@ -48,6 +48,27 @@ try {
             New-Item -ItemType Directory -Path (Join-Path $StageDir "deps\fidelityfx") -Force | Out-Null
             Copy-Item "$fx\amd_fidelityfx*.dll" (Join-Path $StageDir "deps\fidelityfx") -Force
         }
+
+        # Microsoft's Direct3D 12 Agility SDK, when a local copy exists: the
+        # runtime reads D3D12\D3D12Core.dll beside tequesta-runtime.exe. It is
+        # never stored in the repository (docs/asset-policy.md, and
+        # scripts/get-d3d12.ps1: Microsoft's licence travels beside the DLL);
+        # a missing copy only leaves it out, and the launcher fetches it on
+        # Windows 10.
+        $d3d12 = @("target\release\D3D12", "target\diag\D3D12") |
+            Where-Object { Test-Path (Join-Path $_ "D3D12Core.dll") } |
+            Select-Object -First 1
+        if ($d3d12) {
+            New-Item -ItemType Directory -Path (Join-Path $StageDir "D3D12") -Force | Out-Null
+            Copy-Item "$d3d12\D3D12Core.dll" (Join-Path $StageDir "D3D12") -Force
+            $lic = Join-Path $d3d12 "microsoft-d3d12-license.txt"
+            if (Test-Path $lic) {
+                Copy-Item $lic (Join-Path $StageDir "D3D12") -Force
+            }
+            Write-Host "Included Microsoft's Direct3D 12 runtime (Agility SDK) from $d3d12"
+        } else {
+            Write-Host "No local D3D12\D3D12Core.dll; the launcher fetches it on Windows 10."
+        }
     }
 
     Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -Force

@@ -1,8 +1,23 @@
 use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use serde_json::Value;
+
+/// Microsoft's Direct3D 12 Agility SDK runtime: the DLL `victory` asks Windows
+/// for through `D3D12SDKPath` (`.\D3D12\`), beside the runtime executable.
+pub const D3D12_CORE_DLL: &str = "D3D12Core.dll";
+
+/// The Agility SDK release `scripts/get-d3d12.ps1` fetches (package
+/// `Microsoft.Direct3D.D3D12`): the one the translated shaders are tested with.
+pub const D3D12_SDK_VERSION: &str = "1.614.1";
+
+/// The official fetcher, embedded so the launcher can run it without the
+/// repository: it checks the 22 MB NuGet package and the DLL against the
+/// SHA-256 of the tested copies and the DLL against Microsoft's signature,
+/// then saves Microsoft's licence beside it.
+const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 
 /// The Streamline release this launcher fetches, the same one
 /// `scripts/get-nvidia-sdks.ps1` names. The direct URL avoids the
@@ -31,6 +46,9 @@ pub struct DepsStatus {
     /// Files DLSS Frame Generation needs that `streamline_dir` lacks. DLSS
     /// upscaling can still run without them; frame generation cannot.
     pub fg_missing: Vec<&'static str>,
+    /// The `D3D12` folder a runtime started by this launcher reads
+    /// `D3D12Core.dll` from, when the Agility SDK is already in place.
+    pub d3d12_dir: Option<PathBuf>,
 }
 
 impl DepsStatus {
@@ -148,6 +166,176 @@ pub fn persistent_streamline_dir(exe_dir: &Path) -> PathBuf {
     p
 }
 
+/// `D3D12` beside `runtime_exe`: where Direct3D 12 looks when `victory`'s
+/// `D3D12SDKPath` (`.\D3D12\`) is read. In a package that is beside
+/// `tequesta-runtime.exe`; in a dev build beside `target/<profile>/victory.exe`.
+pub fn d3d12_dir_for_runtime(runtime_exe: &Path) -> PathBuf {
+    runtime_exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("D3D12")
+}
+
+/// Whether `dir` carries Microsoft's newer Direct3D 12 runtime.
+pub fn d3d12_ready(dir: &Path) -> bool {
+    dir.join(D3D12_CORE_DLL).is_file()
+}
+
+/// The folders a runtime started by this launcher may read `D3D12Core.dll`
+/// from, most likely first: beside `tequesta-runtime.exe` (the installed
+/// package), beside a dev `target/<profile>/victory.exe`, then beside the
+/// launcher's own executable.
+pub fn d3d12_candidates(exe_dir: &Path, repo_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![exe_dir.join("D3D12")];
+    if let Some(repo) = repo_dir {
+        for profile in ["release", "diag"] {
+            let runtime_dir = repo.join("target").join(profile);
+            if runtime_dir.join("victory.exe").is_file() {
+                let d3d12 = runtime_dir.join("D3D12");
+                if !dirs.contains(&d3d12) {
+                    dirs.push(d3d12);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// The `D3D12` folder holding the Agility SDK, when a run would find it.
+pub fn detect_d3d12(exe_dir: &Path, repo_dir: Option<&Path>) -> Option<PathBuf> {
+    d3d12_candidates(exe_dir, repo_dir)
+        .into_iter()
+        .find(|dir| d3d12_ready(dir))
+}
+
+/// Windows' build number (`RtlGetVersion`, which no compatibility shim
+/// changes): 19045 is Windows 10 22H2, 22000 and up Windows 11.
+/// `VICTORY_WINDOWS_BUILD` stands in for it, as it does in the runtime.
+pub fn windows_build() -> Option<u32> {
+    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+    {
+        return Some(build);
+    }
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+    let mut info = OsVersionInfo {
+        size: std::mem::size_of::<OsVersionInfo>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
+}
+
+/// Windows 10 (build < 22000) without Microsoft's runtime: its own Direct3D
+/// 12 stops at shader model 6.5 and refuses the translated shaders' directly
+/// indexed descriptor heaps, so the Agility SDK must be in place before a run.
+pub fn needs_agility_sdk(build: Option<u32>, core_present: bool) -> bool {
+    !core_present && build.is_some_and(|build| build < 22000)
+}
+
+pub fn spawn_download_d3d12(dirs: Vec<PathBuf>, tx: mpsc::Sender<DownloadEvent>) {
+    std::thread::spawn(move || {
+        let res = download_d3d12_inner(&dirs, &tx);
+        let _ = tx.send(DownloadEvent::Finished(res));
+    });
+}
+
+/// Fetches Microsoft's runtime into the folder the runtime reads, then copies
+/// it to the other folders a runtime this launcher may start could read.
+fn download_d3d12_inner(
+    dirs: &[PathBuf],
+    tx: &mpsc::Sender<DownloadEvent>,
+) -> Result<String, String> {
+    let Some(primary) = dirs.first() else {
+        return Err("No folder to put D3D12Core.dll in.".to_owned());
+    };
+    if dirs.iter().all(|dir| d3d12_ready(dir)) {
+        return Ok(format!(
+            "Microsoft's Direct3D 12 runtime {D3D12_SDK_VERSION} is already in {}.",
+            primary.display()
+        ));
+    }
+
+    let _ = tx.send(DownloadEvent::Status(format!(
+        "Downloading Microsoft's Direct3D 12 runtime (Agility SDK {D3D12_SDK_VERSION}, about 22 MB) from nuget.org..."
+    )));
+    std::fs::create_dir_all(primary)
+        .map_err(|e| format!("Failed to create {}: {e}", primary.display()))?;
+
+    let script = std::env::temp_dir().join(format!(
+        "tequesta-get-d3d12-{}.ps1",
+        std::process::id()
+    ));
+    std::fs::write(&script, FETCH_D3D12)
+        .map_err(|e| format!("Cannot write {}: {e}", script.display()))?;
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg("-To")
+        .arg(primary)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output();
+    let _ = std::fs::remove_file(&script);
+
+    let output = output.map_err(|e| format!("Could not start Windows PowerShell: {e}"))?;
+    if !output.status.success() || !d3d12_ready(primary) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let said = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(if said.is_empty() {
+            format!(
+                "Microsoft's Direct3D 12 runtime did not arrive in {} (PowerShell exit {}).",
+                primary.display(),
+                output.status
+            )
+        } else {
+            format!("Microsoft's Direct3D 12 runtime did not arrive: {said}")
+        });
+    }
+
+    // The runtime reads exactly one folder (`D3D12` beside itself); the others
+    // are for a runtime found later (a dev build beside the package).
+    let mut deployed = vec![primary.clone()];
+    for dir in &dirs[1..] {
+        if dir == primary {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        if std::fs::copy(primary.join(D3D12_CORE_DLL), dir.join(D3D12_CORE_DLL)).is_ok() {
+            if let Ok(license) = std::fs::read(primary.join("microsoft-d3d12-license.txt")) {
+                let _ = std::fs::write(dir.join("microsoft-d3d12-license.txt"), license);
+            }
+            deployed.push(dir.clone());
+        }
+    }
+    Ok(format!(
+        "DirectX 12 Agility SDK {D3D12_SDK_VERSION} ready in {}.",
+        deployed
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 /// Where `victory get-dlss` puts NVIDIA's files: `%LOCALAPPDATA%\victory`
 /// (or `VICTORY_HOME`). The launcher keeps its own copy under `Tequesta`, so
 /// this folder is looked at too: a fetch made by the CLI is found as is.
@@ -218,11 +406,13 @@ pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
 
     let dlss_missing = streamline_dir.as_deref().map(missing_dlss_files).unwrap_or_default();
     let fg_missing = streamline_dir.as_deref().map(missing_fg_files).unwrap_or_default();
+    let d3d12_dir = detect_d3d12(exe_dir, repo_dir);
     DepsStatus {
         streamline_dir,
         fidelityfx_dir,
         dlss_missing,
         fg_missing,
+        d3d12_dir,
     }
 }
 
@@ -452,7 +642,7 @@ mod tests {
     fn a_complete_folder_misses_nothing_whatever_the_case() {
         let dir = folder("complete", &["SL.INTERPOSER.DLL", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"]);
         assert!(missing_dlss_files(&dir).is_empty());
-        let status = DepsStatus { streamline_dir: Some(dir.clone()), fidelityfx_dir: None, dlss_missing: Vec::new(), fg_missing: missing_fg_files(&dir) };
+        let status = DepsStatus { streamline_dir: Some(dir.clone()), fidelityfx_dir: None, dlss_missing: Vec::new(), fg_missing: missing_fg_files(&dir), d3d12_dir: None };
         assert!(status.dlss_ready());
         assert!(!status.fg_ready());
         let _ = std::fs::remove_dir_all(&dir);
@@ -487,6 +677,7 @@ mod tests {
             fidelityfx_dir: None,
             dlss_missing: missing_dlss_files(&dir),
             fg_missing: missing_fg_files(&dir),
+            d3d12_dir: None,
         };
         assert!(status.dlss_ready());
         assert!(!status.fg_ready());
@@ -513,10 +704,57 @@ mod tests {
             fidelityfx_dir: None,
             dlss_missing: missing_dlss_files(&dir),
             fg_missing: missing_fg_files(&dir),
+            d3d12_dir: None,
         };
         assert!(status.dlss_ready());
         assert!(status.fg_ready());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d3d12_core_is_found_beside_the_runtime() {
+        // The installed layout: tequesta-runtime.exe and D3D12 beside Tequesta.exe.
+        let exe_dir = folder("d3d12-installed", &["tequesta-runtime.exe"]);
+        let d3d12 = exe_dir.join("D3D12");
+        std::fs::create_dir_all(&d3d12).unwrap();
+        std::fs::write(d3d12.join(D3D12_CORE_DLL), b"Microsoft's runtime").unwrap();
+
+        assert!(d3d12_ready(&d3d12));
+        assert_eq!(
+            d3d12_dir_for_runtime(&exe_dir.join("tequesta-runtime.exe")),
+            d3d12
+        );
+        assert_eq!(detect_d3d12(&exe_dir, None), Some(d3d12));
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn d3d12_core_beside_a_dev_runtime_is_found_next_to_the_launcher() {
+        // The dev layout: the launcher is beside a package, while the runtime
+        // it starts is target/release/victory.exe, whose D3D12 folder is the one
+        // Direct3D 12 reads.
+        let root = std::env::temp_dir().join(format!("tequesta-d3d12-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("package");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let repo = root.join("repo");
+        let runtime_dir = repo.join("target").join("release");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(runtime_dir.join("victory.exe"), b"").unwrap();
+        let d3d12 = runtime_dir.join("D3D12");
+        std::fs::create_dir_all(&d3d12).unwrap();
+        std::fs::write(d3d12.join(D3D12_CORE_DLL), b"Microsoft's runtime").unwrap();
+
+        assert_eq!(detect_d3d12(&exe_dir, Some(&repo)), Some(d3d12));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_10_without_the_agility_sdk_needs_it() {
+        assert!(needs_agility_sdk(Some(19045), false));
+        assert!(!needs_agility_sdk(Some(19045), true));
+        assert!(!needs_agility_sdk(Some(22631), false));
+        assert!(!needs_agility_sdk(None, false));
     }
 
     #[test]

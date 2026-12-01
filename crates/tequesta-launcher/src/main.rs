@@ -19,7 +19,10 @@ use config::{
     CUSTOM_PRESET, LauncherConfig, PRESETS, PRESET_VAR, ReleaseChannel, VictorySettings,
     SETTINGS_DEFS, SettingTab, preset_note,
 };
-use deps::{DepsStatus, DownloadEvent, detect_deps, spawn_download_fidelityfx, spawn_download_streamline};
+use deps::{
+    DepsStatus, DownloadEvent, d3d12_dir_for_runtime, d3d12_ready, detect_deps, needs_agility_sdk,
+    spawn_download_d3d12, spawn_download_fidelityfx, spawn_download_streamline,
+};
 use launch::{GameEvent, LaunchControl, PreloadPhase, build_launch_env, resolve_runtime_exe, spawn_runtime};
 use theme::{AMBER, BG, BORDER, CORAL, HEADER_BG, MUTED, RED, ROW_HL, TEAL, WHITE, draw_sunset_bar, section_card, vice_badge};
 use updater::{
@@ -48,6 +51,9 @@ struct TequestaApp {
     settings: VictorySettings,
     /// What the machine reports at start; None when detection failed.
     hardware: hardware::Hardware,
+    /// Windows' build number: below 22000 is Windows 10, whose own Direct3D 12
+    /// needs the Agility SDK for the translated shaders.
+    windows_build: Option<u32>,
     /// The profile `victory_presets::recommend` gives this machine.
     recommended: &'static str,
     bindings_path: PathBuf,
@@ -161,6 +167,7 @@ impl TequestaApp {
             settings_path,
             settings,
             hardware,
+            windows_build: deps::windows_build(),
             recommended,
             bindings_path,
             bindings,
@@ -209,6 +216,37 @@ impl TequestaApp {
         self.deps = detect_deps(&self.exe_dir, self.repo_dir.as_deref());
     }
 
+    /// The folders `D3D12Core.dll` has to reach: beside the runtime this
+    /// launcher would start, then beside the launcher itself.
+    fn d3d12_download_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(runtime) =
+            resolve_runtime_exe(&self.exe_dir, self.repo_dir.as_deref(), &self.cfg.build_profile)
+        {
+            dirs.push(d3d12_dir_for_runtime(&runtime));
+        }
+        let beside_launcher = self.exe_dir.join("D3D12");
+        if !dirs.contains(&beside_launcher) {
+            dirs.push(beside_launcher);
+        }
+        dirs
+    }
+
+    fn start_d3d12_download(&mut self) {
+        let dirs = self.d3d12_download_dirs();
+        let (tx, rx) = mpsc::channel();
+        self.dl_error = None;
+        self.dl_busy = true;
+        self.dl_rx = Some(rx);
+        self.status_msg =
+            "Downloading Microsoft's Direct3D 12 runtime (Agility SDK)...".to_owned();
+        self.push_log(format!(
+            "Fetching the DirectX 12 Agility SDK into {}.",
+            dirs.first().map_or_else(|| "the runtime folder".to_owned(), |d| d.display().to_string())
+        ));
+        spawn_download_d3d12(dirs, tx);
+    }
+
     fn save_all(&mut self) {
         if let Err(e) = self.cfg.save() {
             self.status_msg = format!("Config save error: {e}");
@@ -251,6 +289,25 @@ impl TequestaApp {
                 self.deps.dlss_missing.join(", "),
                 dir.display()
             ));
+        }
+        // Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses
+        // the translated shaders: fetch Microsoft's runtime before a run, so
+        // the game does not close seconds after its first frame (issue #17).
+        // The folder that matters is the one beside the runtime just resolved.
+        let runtime_has_d3d12 = d3d12_ready(&d3d12_dir_for_runtime(&runtime_exe));
+        if needs_agility_sdk(self.windows_build, runtime_has_d3d12) {
+            if self.dl_busy {
+                self.status_msg =
+                    "Wait for the DirectX 12 Agility SDK download to finish, then click Play again."
+                        .to_owned();
+                return;
+            }
+            self.start_d3d12_download();
+            self.status_msg =
+                "Windows 10 needs Microsoft's Direct3D 12 runtime (Agility SDK): downloading it. \
+                 Click Play again when the download finishes."
+                    .to_owned();
+            return;
         }
         let (console, env_vars) =
             build_launch_env(&self.settings, &self.deps, &self.settings_path, &self.bindings_path, &self.exe_path);
@@ -827,6 +884,50 @@ impl eframe::App for TequestaApp {
                                     self.dl_busy = true;
                                     self.dl_rx = Some(rx);
                                     spawn_download_fidelityfx(self.exe_dir.clone(), tx);
+                                }
+                            }
+                        });
+
+                        // Microsoft's Direct3D 12 Agility SDK: the runtime reads
+                        // D3D12\D3D12Core.dll beside itself. Windows 10 needs it
+                        // (its own stops at shader model 6.5); Windows 11's own is
+                        // enough, so the download stays optional there.
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("DirectX 12 Agility SDK:");
+                            if self.deps.d3d12_dir.is_some() {
+                                vice_badge(ui, "READY", TEAL);
+                            } else if needs_agility_sdk(self.windows_build, false) {
+                                vice_badge(ui, "NEEDED", AMBER);
+                                ui.label(
+                                    egui::RichText::new("Windows 10 requires it")
+                                        .color(AMBER)
+                                        .size(11.0),
+                                )
+                                .on_hover_text(
+                                    "Windows 10's own Direct3D 12 stops at shader model 6.5. The game's translated shaders need 6.6, so Microsoft's newer runtime is fetched into D3D12 beside the runtime.",
+                                );
+                                if ui
+                                    .add_enabled(!self.dl_busy, egui::Button::new("Download Agility SDK"))
+                                    .clicked()
+                                {
+                                    self.start_d3d12_download();
+                                }
+                            } else {
+                                vice_badge(ui, "OPTIONAL", MUTED);
+                                ui.label(
+                                    egui::RichText::new("Windows 11's own runtime is enough")
+                                        .color(MUTED)
+                                        .size(11.0),
+                                )
+                                .on_hover_text(
+                                    "Windows 11's own Direct3D 12 runs the translated shaders. Microsoft's newer runtime can still be installed here.",
+                                );
+                                if ui
+                                    .add_enabled(!self.dl_busy, egui::Button::new("Download Agility SDK"))
+                                    .clicked()
+                                {
+                                    self.start_d3d12_download();
                                 }
                             }
                         });
