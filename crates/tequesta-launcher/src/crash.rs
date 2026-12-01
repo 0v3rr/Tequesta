@@ -3,62 +3,91 @@
 //! Nothing is sent by the launcher itself. "Open a GitHub issue" opens the
 //! tracker's new-issue page in the browser with the report already in it, and
 //! the user submits it there (so the report is theirs to send, and no token of
-//! ours travels in the binary). "Save report" writes a zip the user can attach
-//! to an issue or send in a message.
+//! ours travels in the binary). "Copy issue" puts a short Markdown summary on
+//! the clipboard. "Save report" writes a zip the user can attach to an issue
+//! or send in a message.
 //!
 //! The report itself is the runtime's (`victory_core::crash`), written beside
 //! the run's log as `crash-<stamp>.txt` when it panics or ends with an error.
+//! This module adds the launcher's own log and the title's `crashes.log`, so a
+//! report that could not name its log still carries the end of the session.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The longest issue body a browser accepts in a URL without cutting it.
 const BODY_CHARS: usize = 6000;
+/// Bytes of a file read for a tail.
+const TAIL_BYTES: u64 = 256 << 10;
+/// Lines of the session log promised by the Markdown summary.
+const SUMMARY_LOG_LINES: usize = 150;
+/// Lines of `crashes.log` kept in the summary and the issue body.
+const CRASH_LOG_LINES: usize = 40;
 
 pub struct CrashDialog {
     pub code: i32,
-    /// The whole report (`crash-*.txt`), or what the launcher can say when there is none.
+    /// The whole report (`crash-*.txt`), plus the launcher's and the title's
+    /// own tails, or what the launcher can say when there is none.
     pub report: String,
     /// Where the report was read from.
     pub report_path: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
     pub settings_path: Option<PathBuf>,
+    /// The title's `crashes.log`, when one from this run was found.
+    pub crashes_path: Option<PathBuf>,
     pub status: String,
 }
 
 impl CrashDialog {
-    /// The report of a run that ended with exit `code`, if it left one: the newest
-    /// `crash-*.txt` beside its log, and failing that the log's own tail is all there is
-    /// (a run killed from outside, a hung card: nothing wrote a report).
-    pub fn find(log_path: Option<&Path>, code: i32) -> Self {
+    /// The report of a run that ended with exit `code`, if it left one: the
+    /// newest `crash-*.txt` beside its log **written since `started`**, and
+    /// failing that the log's own tail is all there is (a run killed from
+    /// outside, a hung card: nothing wrote a report).
+    ///
+    /// `launcher.log` and the title's `crashes.log` are appended to the report
+    /// in every case, including the fallback, so a log-less crash still shows
+    /// what the session said last.
+    pub fn find(
+        log_path: Option<&Path>,
+        code: i32,
+        started: Option<SystemTime>,
+        settings: Option<&Path>,
+    ) -> Self {
         let dir = log_path.and_then(Path::parent);
-        let newest = dir.and_then(newest_report);
+        let newest = dir.and_then(|dir| newest_report(dir, started));
         let (report, report_path) = match &newest {
-            Some(path) => (
-                std::fs::read_to_string(path).unwrap_or_default(),
-                Some(path.clone()),
-            ),
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) if !text.is_empty() => (text, Some(path.clone())),
+                _ => (String::new(), None),
+            },
             None => (String::new(), None),
         };
-        let report = if report.is_empty() {
+        let mut report = if report.is_empty() {
             format!(
-                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} and left no crash report \\
+                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} and left no crash report \
                  (killed from outside, or the card was removed or hung).\n",
                 env!("TEQUESTA_VERSION")
             )
         } else {
             report
         };
-        let settings_path = log_path
-            .and_then(Path::parent)
-            .map(|dir| dir.join("victory-settings.txt"))
-            .filter(|path| path.is_file());
+        let launcher_tail = log_path.map(|log| tail_lines(log, SUMMARY_LOG_LINES)).unwrap_or_default();
+        let crashes_path = dir.and_then(|dir| newest_crashes_log(dir, started));
+        let crash_tail = crashes_path
+            .as_deref()
+            .map(|path| tail_lines(path, SUMMARY_LOG_LINES))
+            .unwrap_or_default();
+        append_tail(&mut report, "launcher_tail", &launcher_tail);
+        append_tail(&mut report, "crash_tail", &crash_tail);
+        let settings_path = find_settings(settings, dir);
         Self {
             code,
             report,
             report_path,
             log_path: log_path.map(Path::to_path_buf),
             settings_path,
+            crashes_path,
             status: String::new(),
         }
     }
@@ -78,59 +107,168 @@ impl CrashDialog {
         format!("{kind}: {message}")
     }
 
+    /// The raw report with the user's profile path and name removed.
+    pub fn redacted_report(&self) -> String {
+        redact(&self.report)
+    }
+
+    /// A short Markdown summary, ready to paste into a GitHub issue: build,
+    /// system/GPU context, the error and its top frames, and the last 150
+    /// lines of the run. It is already redacted.
+    pub fn summary_markdown(&self) -> String {
+        let parts = parts(&self.report);
+        let get = |key: &str| {
+            parts
+                .head
+                .iter()
+                .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                .unwrap_or("")
+        };
+        let messages: Vec<&str> = parts
+            .head
+            .iter()
+            .filter_map(|line| line.strip_prefix("message="))
+            .collect();
+        let hosts: Vec<&str> = parts
+            .head
+            .iter()
+            .filter_map(|line| line.strip_prefix("host="))
+            .collect();
+        let settings: Vec<&str> = parts
+            .head
+            .iter()
+            .filter_map(|line| line.strip_prefix("setting="))
+            .collect();
+        let first = messages.first().copied().unwrap_or("the run failed");
+        let kind = get("kind");
+        let mut out = String::new();
+        out.push_str(&format!("# [crash] {kind}: {first}\n\n"));
+
+        out.push_str("## Build\n");
+        if !get("tequesta").is_empty() {
+            out.push_str(&format!("- Tequesta: `{}`\n", get("tequesta")));
+        }
+        if !get("kind").is_empty() {
+            out.push_str(&format!("- Kind: `{}`\n", get("kind")));
+        }
+        if !get("created").is_empty() {
+            out.push_str(&format!("- Created: `{}`\n", get("created")));
+        }
+        if !get("thread").is_empty() {
+            out.push_str(&format!("- Thread: `{}`\n", get("thread")));
+        }
+        out.push_str(&format!("- Exit code: `{}`\n", self.code));
+
+        out.push_str("\n## System\n");
+        let os = get("os");
+        let arch = get("arch");
+        if !os.is_empty() || !arch.is_empty() {
+            out.push_str(&format!("- OS: `{os}` `{arch}`\n"));
+        }
+        if !get("cpus").is_empty() {
+            out.push_str(&format!("- CPUs: {}\n", get("cpus")));
+        }
+        if !get("cpu").is_empty() {
+            out.push_str(&format!("- CPU: {}\n", get("cpu")));
+        }
+        if hosts.is_empty() {
+            out.push_str("- GPU / driver: not in the report\n");
+        } else {
+            for line in &hosts {
+                out.push_str(&format!("- {line}\n"));
+            }
+        }
+
+        out.push_str("\n## Error\n```text\n");
+        if messages.is_empty() {
+            out.push_str("(no message)\n");
+        } else {
+            for line in &messages {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("```\n");
+
+        if !parts.backtrace.is_empty() {
+            out.push_str("\n## Stack (top 10)\n```text\n");
+            for line in parts.backtrace.iter().take(10) {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+
+        if !settings.is_empty() {
+            out.push_str("\n## Configuration\n");
+            for line in settings.iter().take(30) {
+                out.push_str(&format!("- `{line}`\n"));
+            }
+            if settings.len() > 30 {
+                out.push_str(&format!("- … {} more\n", settings.len() - 30));
+            }
+        }
+
+        let tail = primary_tail(&parts);
+        let tail = last_n(&tail, SUMMARY_LOG_LINES);
+        out.push_str("\n## Last 150 log lines\n```text\n");
+        if tail.is_empty() {
+            out.push_str("(no log lines available)\n");
+        } else {
+            for line in tail {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("```\n");
+
+        let crashes = last_n(&parts.crash_tail, CRASH_LOG_LINES);
+        if !crashes.is_empty() {
+            out.push_str("\n## crashes.log (last lines)\n```text\n");
+            for line in crashes {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+
+        out.push_str("\n---\n");
+        out.push_str("Generated by Tequesta. Attach the zip if the tracker asks for the full log.\n");
+        redact(&out)
+    }
+
     /// The text of an issue: the report without the backtrace's frames, cut to what a URL
     /// takes, with the log's own tail kept whole.
     pub fn body(&self) -> String {
+        let parts = parts(&self.report);
         let mut text = String::new();
-        let mut in_backtrace = false;
-        let mut in_tail = false;
-        let mut tail = String::new();
-        for line in self.report.lines() {
-            if line == "backtrace=" {
-                in_backtrace = true;
-                text.push_str("backtrace: (see the saved report; the frames do not fit in an issue)\n");
-                continue;
-            }
-            if line == "log_tail=" {
-                in_backtrace = false;
-                in_tail = true;
-                continue;
-            }
-            if in_backtrace {
-                continue;
-            }
-            if in_tail {
-                tail.push_str(line);
-                tail.push('\n');
-                continue;
-            }
+        for line in &parts.head {
             text.push_str(line);
             text.push('\n');
         }
-        // The log tail is kept to its last lines, which is where the failure is.
-        let tail_lines: Vec<&str> = tail.lines().collect();
-        let keep = tail_lines.len().saturating_sub(120);
-        let tail: String = tail_lines[keep..].join("\n");
-        let tail = tail
+        let tail = primary_tail(&parts);
+        let tail: String = last_n(&tail, 120)
+            .join("\n")
             .replace('\r', "")
             .replace(['\u{0000}', '\u{2028}', '\u{2029}'], "");
         text.push_str("\nlog (last lines):\n```\n");
         text.push_str(&tail);
         text.push_str("\n```\n");
+        if !parts.crash_tail.is_empty() {
+            let crashes: String = last_n(&parts.crash_tail, CRASH_LOG_LINES)
+                .join("\n")
+                .replace('\r', "")
+                .replace(['\u{0000}', '\u{2028}', '\u{2029}'], "");
+            text.push_str("\ncrashes.log (last lines):\n```\n");
+            text.push_str(&crashes);
+            text.push_str("\n```\n");
+        }
         if self.status.is_empty() {
             text.push_str("\n(report from `Tequesta ");
             text.push_str(env!("TEQUESTA_VERSION"));
             text.push_str("`)\n");
         }
-        // A report goes to a public tracker: the user's own profile path is no one's business.
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            let home = home.to_string_lossy();
-            if home.len() > 3 {
-                text = text.replace(home.as_ref(), r"C:\Users\<user>");
-                text = text.replace(&home.replace('\\', "/"), "C:/Users/<user>");
-            }
-        }
-        truncate(text, BODY_CHARS)
+        truncate(redact(&text), BODY_CHARS)
     }
 
     /// The tracker's new-issue page, with the report in it: `labels=crash`.
@@ -149,12 +287,12 @@ impl CrashDialog {
         let url = self.issue_url(repo_slug);
         self.status = match open(&url) {
             Ok(()) => "Opened the issue page in your browser. Submit it there.".to_owned(),
-            Err(e) => format!("Could not open the browser: {e}. Use Copy report instead."),
+            Err(e) => format!("Could not open the browser: {e}. Use Copy issue instead."),
         };
     }
 
-    /// Writes a zip with the report, the log and the settings: what to attach when the
-    /// browser is not the way to report it.
+    /// Writes a zip with the summary, the report, both logs and the settings,
+    /// all redacted: what to attach when the browser is not the way to report it.
     pub fn save(&mut self, to: &Path) -> String {
         let file = match std::fs::File::create(to) {
             Ok(file) => file,
@@ -168,15 +306,22 @@ impl CrashDialog {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
         let mut add = |name: &str, text: String| {
+            let text = redact(&text);
             if zip.start_file(name, options).is_ok() {
                 let _ = zip.write_all(text.as_bytes());
             }
         };
+        add("report.md", self.summary_markdown());
         add("crash.txt", self.report.clone());
         if let Some(log) = &self.log_path
             && let Ok(text) = std::fs::read(log)
         {
             add("run.log", String::from_utf8_lossy(&text).into_owned());
+        }
+        if let Some(crashes) = &self.crashes_path
+            && let Ok(text) = std::fs::read(crashes)
+        {
+            add("crashes.log", String::from_utf8_lossy(&text).into_owned());
         }
         if let Some(settings) = &self.settings_path
             && let Ok(text) = std::fs::read(settings)
@@ -194,9 +339,122 @@ impl CrashDialog {
     }
 }
 
-/// The newest `crash-*.txt` in `dir`.
-fn newest_report(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+/// The sections a report can have. The tails are kept together and last, so a
+/// log line that happens to look like a section name cannot split the head.
+#[derive(Default)]
+struct ReportParts<'a> {
+    head: Vec<&'a str>,
+    backtrace: Vec<&'a str>,
+    log_tail: Vec<&'a str>,
+    launcher_tail: Vec<&'a str>,
+    crash_tail: Vec<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Head,
+    Backtrace,
+    LogTail,
+    LauncherTail,
+    CrashTail,
+}
+
+fn parts(report: &str) -> ReportParts<'_> {
+    let mut parts = ReportParts::default();
+    let mut section = Section::Head;
+    for line in report.lines() {
+        let next = match line {
+            "backtrace=" => Some(Section::Backtrace),
+            "log_tail=" => Some(Section::LogTail),
+            "launcher_tail=" => Some(Section::LauncherTail),
+            "crash_tail=" => Some(Section::CrashTail),
+            _ => None,
+        };
+        if let Some(next) = next {
+            section = next;
+            continue;
+        }
+        match section {
+            Section::Head => parts.head.push(line),
+            Section::Backtrace => parts.backtrace.push(line),
+            Section::LogTail => parts.log_tail.push(line),
+            Section::LauncherTail => parts.launcher_tail.push(line),
+            Section::CrashTail => parts.crash_tail.push(line),
+        }
+    }
+    parts
+}
+
+/// The tail a report should show first: a usable tail with at least 150
+/// lines, else the longest usable one. The runtime's log is preferred when
+/// both are long enough; the launcher's capture is the fallback when the
+/// runtime could not write its own file.
+fn primary_tail<'a>(parts: &ReportParts<'a>) -> Vec<&'a str> {
+    let usable = |lines: &[&str]| {
+        !lines.is_empty()
+            && !lines
+                .iter()
+                .all(|line| line.trim().is_empty() || line.contains("had no log file"))
+    };
+    let mut longest: &[&str] = &[];
+    for candidate in [&parts.log_tail, &parts.launcher_tail, &parts.crash_tail] {
+        if !usable(candidate) {
+            continue;
+        }
+        if candidate.len() >= SUMMARY_LOG_LINES {
+            return candidate.clone();
+        }
+        if candidate.len() > longest.len() {
+            longest = candidate;
+        }
+    }
+    longest.to_vec()
+}
+
+fn last_n<'a>(lines: &[&'a str], n: usize) -> Vec<&'a str> {
+    let start = lines.len().saturating_sub(n);
+    lines[start..].to_vec()
+}
+
+fn append_tail(report: &mut String, name: &str, tail: &str) {
+    if tail.trim().is_empty() {
+        return;
+    }
+    if !report.ends_with('\n') {
+        report.push('\n');
+    }
+    report.push_str(name);
+    report.push_str("=\n");
+    report.push_str(tail);
+    if !tail.ends_with('\n') {
+        report.push('\n');
+    }
+}
+
+/// The last `max_lines` lines of a file, read from its end.
+fn tail_lines(path: &Path, max_lines: usize) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = len.saturating_sub(TAIL_BYTES);
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(TAIL_BYTES).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // The first line of a mid-file read is usually partial.
+    if from > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    last_n(&lines, max_lines).join("\n")
+}
+
+/// The newest `crash-*.txt` in `dir` written at or after `since`.
+fn newest_report(dir: &Path, since: Option<SystemTime>) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
@@ -205,11 +463,84 @@ fn newest_report(dir: &Path) -> Option<PathBuf> {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        if since.is_some_and(|started| modified < started) {
+            continue;
+        }
         if best.as_ref().is_none_or(|(when, _)| modified > *when) {
             best = Some((modified, entry.path()));
         }
     }
     best.map(|(_, path)| path)
+}
+
+/// Where the runtime keeps its title-side crash log: beside the run log, or
+/// under `VICTORY_DATA_DIR`/`<title id>/crashes.log`.
+fn newest_crashes_log(log_dir: &Path, since: Option<SystemTime>) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    {
+        let mut consider = |path: PathBuf| {
+            let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+                return;
+            };
+            if since.is_some_and(|started| modified < started) {
+                return;
+            }
+            if best.as_ref().is_none_or(|(when, _)| modified > *when) {
+                best = Some((modified, path));
+            }
+        };
+        consider(log_dir.join("crashes.log"));
+        for base in victory_bases(Some(log_dir)) {
+            consider(base.join("crashes.log"));
+            if let Ok(entries) = std::fs::read_dir(base.join("data")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        consider(path.join("crashes.log"));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// The folders `victory` uses below `%LOCALAPPDATA%` or `VICTORY_HOME`.
+fn victory_bases(log_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(dir) = log_dir
+        && let Some(parent) = dir.parent()
+    {
+        bases.push(parent.to_path_buf());
+    }
+    if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(home));
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(base).join("victory"));
+    }
+    bases.sort();
+    bases.dedup();
+    bases
+}
+
+/// The settings file the run actually used: the launcher knows its exact
+/// path; the usual locations are tried when it does not.
+fn find_settings(explicit: Option<&Path>, log_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit.filter(|path| path.is_file()) {
+        return Some(path.to_path_buf());
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = log_dir {
+        candidates.push(dir.join("victory-settings.txt"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("victory-settings.txt"));
+        }
+    }
+    for base in victory_bases(log_dir) {
+        candidates.push(base.join("victory-settings.txt"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn open(url: &str) -> std::io::Result<()> {
@@ -227,6 +558,30 @@ fn open(url: &str) -> std::io::Result<()> {
     {
         std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
     }
+}
+
+/// A report goes to a public tracker: the user's own profile path and name
+/// are no one's business. Applied to the copied summary and every zip entry.
+fn redact(text: &str) -> String {
+    let home = std::env::var_os("USERPROFILE").map(|v| v.to_string_lossy().into_owned());
+    let user = std::env::var_os("USERNAME").map(|v| v.to_string_lossy().into_owned());
+    redact_with(text, home.as_deref(), user.as_deref())
+}
+
+fn redact_with(text: &str, home: Option<&str>, user: Option<&str>) -> String {
+    let mut out = text.to_owned();
+    if let Some(home) = home
+        && home.len() > 3
+    {
+        out = out.replace(home, r"C:\Users\<user>");
+        out = out.replace(&home.replace('\\', "/"), "C:/Users/<user>");
+    }
+    if let Some(user) = user
+        && user.len() >= 3
+    {
+        out = out.replace(user, "<user>");
+    }
+    out
 }
 
 fn truncate(text: String, chars: usize) -> String {
@@ -256,6 +611,7 @@ fn encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     fn dialog(report: &str) -> CrashDialog {
         CrashDialog {
@@ -264,13 +620,14 @@ mod tests {
             report_path: None,
             log_path: None,
             settings_path: None,
+            crashes_path: None,
             status: String::new(),
         }
     }
 
     #[test]
     fn the_headline_is_the_kind_and_the_message() {
-        let d = dialog("tequesta=0.1.5\nkind=panic\nmessage=called `Option::unwrap()` on a `None` value\n");
+        let d = dialog("tequesta=0.1.8-beta.1\nkind=panic\nmessage=called `Option::unwrap()` on a `None` value\n");
         assert_eq!(d.headline(), "panic: called `Option::unwrap()` on a `None` value");
     }
 
@@ -292,5 +649,83 @@ mod tests {
     fn a_long_report_is_cut_and_says_so() {
         let d = dialog(&format!("kind=error\nmessage={}\n", "x".repeat(BODY_CHARS * 2)));
         assert!(d.body().ends_with("(report shortened)"));
+    }
+
+    #[test]
+    fn a_report_before_the_run_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("crash-20200101-000000.txt");
+        std::fs::write(&old, "old\n").unwrap();
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(120);
+        let file = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old_time)).unwrap();
+
+        let new = dir.path().join("crash-20261201-000000.txt");
+        std::fs::write(&new, "new\n").unwrap();
+        let since = SystemTime::now() - std::time::Duration::from_secs(60);
+        assert_eq!(newest_report(dir.path(), Some(since)), Some(new));
+    }
+
+    #[test]
+    fn the_summary_keeps_the_last_150_log_lines() {
+        let mut report = String::from("kind=error\nmessage=boom\nlog_tail=\n");
+        for i in 1..=200 {
+            report.push_str(&format!("log line {i}\n"));
+        }
+        let d = dialog(&report);
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("log line 51"), "the 150th line from the end is kept");
+        assert!(markdown.contains("log line 200"));
+        assert!(!markdown.contains("log line 50\n"), "older lines are dropped");
+    }
+
+    #[test]
+    fn the_summary_falls_back_to_the_launcher_log() {
+        let mut report = String::from("kind=killed\nmessage=boom\n");
+        append_tail(&mut report, "launcher_tail", "launcher line");
+        let markdown = dialog(&report).summary_markdown();
+        assert!(markdown.contains("launcher line"));
+        assert!(!markdown.contains("(no log lines available)"));
+    }
+
+    #[test]
+    fn redaction_hides_the_home_and_the_user_name() {
+        let text = r"C:\Users\alice\game\save.dat (alice)";
+        assert_eq!(
+            redact_with(text, Some(r"C:\Users\alice"), Some("alice")),
+            r"C:\Users\<user>\game\save.dat (<user>)"
+        );
+    }
+
+    #[test]
+    fn the_zip_carries_both_logs_and_redacts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        let log = dir.path().join("launcher.log");
+        std::fs::write(&log, format!("launcher line\npath {home}\\game\n")).unwrap();
+        let crashes = dir.path().join("crashes.log");
+        std::fs::write(&crashes, format!("crash line\npath {home}\\game\n")).unwrap();
+        let settings = dir.path().join("victory-settings.txt");
+        std::fs::write(&settings, "VICTORY_DLSS=1\n").unwrap();
+        let mut d = dialog("kind=error\nmessage=boom\n");
+        d.log_path = Some(log);
+        d.crashes_path = Some(crashes);
+        d.settings_path = Some(settings);
+        let zip_path = dir.path().join("report.zip");
+        d.save(&zip_path);
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        for name in ["report.md", "crash.txt", "run.log", "crashes.log", "victory-settings.txt"] {
+            assert!(archive.by_name(name).is_ok(), "missing {name}");
+        }
+        let mut run = String::new();
+        archive.by_name("run.log").unwrap().read_to_string(&mut run).unwrap();
+        let mut crash = String::new();
+        archive.by_name("crashes.log").unwrap().read_to_string(&mut crash).unwrap();
+        if home.len() > 3 {
+            assert!(!run.contains(&home), "the home path is redacted: {run}");
+            assert!(!crash.contains(&home), "the crash log is redacted: {crash}");
+        }
     }
 }

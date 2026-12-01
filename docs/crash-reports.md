@@ -15,6 +15,10 @@ in the browser filled in with it.
   (before the window is held, so the report exists even if the console is
   closed). Only the first error of a process writes one.
 
+The launcher starts the runtime with a dedicated `VICTORY_LOG_FILE`
+(`tequesta-<stamp>-runtime.log`, beside its own capture), so the report always
+knows the session log and can scan it for the `host=` lines.
+
 The file is `crash-<YYYYMMDD-HHMMSS>.txt` **beside the run's log**
 (`VICTORY_LOG_FILE`), else under `%LOCALAPPDATA%\victory\logs`, and holds:
 
@@ -33,17 +37,25 @@ The file is `crash-<YYYYMMDD-HHMMSS>.txt` **beside the run's log**
 ## What the launcher does (`crates/tequesta-launcher/src/crash.rs`)
 
 On `GameEvent::Exited` with a non-zero code the launcher finds the newest
-`crash-*.txt` beside the log (or writes a `kind=killed` summary itself) and opens
-a window: the failure's headline, the report, and four actions.
+`crash-*.txt` beside the log **written since the run started** (or writes a
+`kind=killed` summary itself), appends the end of `launcher.log` and of the
+title's `crashes.log` when one exists, and opens a window: the failure's
+headline, the report, and five actions.
 
 - **Open a GitHub issue** - `https://github.com/<slug>/issues/new?labels=crash&title=…&body=…`,
-  opened in the default browser. The body keeps the head of the report and the
-  log's last ~120 lines, drops the backtrace frames (they do not fit a URL),
-  redacts `%USERPROFILE%` to `C:\Users\<user>`, and is cut at 6,000 characters
-  with "(report shortened)".
-- **Save report...** - a zip (`crash.txt`, `run.log`, `victory-settings.txt`).
-- **Copy report** - the whole report to the clipboard.
+  opened in the default browser. The body keeps the head of the report, the
+  log's last ~120 lines and the end of `crashes.log`, drops the backtrace
+  frames (they do not fit a URL), and is cut at 6,000 characters with
+  "(report shortened)".
+- **Copy issue** - a short Markdown summary for the clipboard: build, system/GPU
+  context, the error and its top frames, and the last 150 lines of the run.
+- **Save report...** - a zip (`report.md`, `crash.txt`, `run.log`,
+  `crashes.log`, `victory-settings.txt`).
+- **Copy raw report** - the whole report, with paths redacted, to the clipboard.
 - **Dismiss**.
+
+Both the copied Markdown and every file in the zip have `%USERPROFILE%` and
+`%USERNAME%` redacted.
 
 ## Why a prefilled issue and not an automatic upload
 
