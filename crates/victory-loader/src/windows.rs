@@ -257,6 +257,7 @@ impl LoadedImage {
                 let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
                     dll: dll.to_owned(),
                     symbol: symbol.to_string(),
+                    name: format!("{dll}!{symbol}"),
                     policy,
                     calls: AtomicU64::new(0),
                 }));

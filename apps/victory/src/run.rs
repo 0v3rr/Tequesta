@@ -116,6 +116,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // The capture folder before any of the title's threads: the first
+        // barrier or shader then does not pay for making it.
+        victory_core::capture::start();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();

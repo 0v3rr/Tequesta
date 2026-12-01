@@ -4,9 +4,12 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`capture`]: the folder a long run's failures and stage times go to
+//!   (`VICTORY_CAPTURE_DIR`).
 //! * [`crash`]: the text report a crash leaves beside the log, which the
 //!   launcher offers to send.
 
+pub mod capture;
 pub mod config;
 pub mod crash;
 pub mod logging;

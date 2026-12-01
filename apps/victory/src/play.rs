@@ -142,6 +142,10 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    // A capture session can be started from a .bat: the folder must survive
+    // the clearing below (`VICTORY_CAPTURE_DIR`, `victory-core::capture`).
+    "VICTORY_CAPTURE_DIR",
+    "VICTORY_SHADER_SAVE",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
