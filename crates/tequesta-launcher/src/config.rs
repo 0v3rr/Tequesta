@@ -374,6 +374,45 @@ pub const SETTINGS_DEFS: &[SettingDef] = &[
     },
 ];
 
+/// Which GitHub release series the updater follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    PreRelease,
+}
+
+impl ReleaseChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::PreRelease => "Pre-release",
+        }
+    }
+
+    pub fn is_pre_release(self) -> bool {
+        matches!(self, Self::PreRelease)
+    }
+
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "pre-release" | "prerelease" | "pre" => Self::PreRelease,
+            _ => Self::Stable,
+        }
+    }
+}
+
+/// Reads a channel without rejecting the whole config over an unknown value: `load` falls back
+/// to `default()` on a parse error, which would drop `game_exe` and `repo_dir` too.
+fn deserialize_release_channel<'de, D>(deserializer: D) -> Result<ReleaseChannel, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(ReleaseChannel::parse(&value))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -381,6 +420,9 @@ pub struct LauncherConfig {
     pub repo_dir: String,
     pub build_profile: String,
     pub check_updates_on_startup: bool,
+    /// Stable by default; testers opt into the pre-release channel from the Updates tab.
+    #[serde(default, deserialize_with = "deserialize_release_channel")]
+    pub release_channel: ReleaseChannel,
 }
 
 impl Default for LauncherConfig {
@@ -390,6 +432,7 @@ impl Default for LauncherConfig {
             repo_dir: String::new(),
             build_profile: "release".to_owned(),
             check_updates_on_startup: true,
+            release_channel: ReleaseChannel::Stable,
         }
     }
 }
@@ -600,6 +643,33 @@ fn dir_is_writable(dir: &Path) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Configs written before the channel existed, and both spellings the UI/TOML may carry.
+    #[test]
+    fn release_channel_defaults_to_stable_and_reads_pre_release() {
+        let cfg: LauncherConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.release_channel, ReleaseChannel::Stable);
+
+        let cfg: LauncherConfig = toml::from_str(r#"release_channel = "pre-release""#).unwrap();
+        assert_eq!(cfg.release_channel, ReleaseChannel::PreRelease);
+
+        let cfg: LauncherConfig = toml::from_str(r#"release_channel = "Prerelease""#).unwrap();
+        assert_eq!(cfg.release_channel, ReleaseChannel::PreRelease);
+    }
+
+    /// An unknown value must not reset `game_exe`/`repo_dir` through `unwrap_or_default`.
+    #[test]
+    fn an_unknown_release_channel_keeps_the_other_settings() {
+        let cfg: LauncherConfig =
+            toml::from_str("game_exe = 'C:/game.exe'\nrelease_channel = 'beta'\n").unwrap();
+        assert_eq!(cfg.release_channel, ReleaseChannel::Stable);
+        assert_eq!(cfg.game_exe, "C:/game.exe");
     }
 }
 

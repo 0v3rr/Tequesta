@@ -6,11 +6,25 @@ use std::sync::mpsc;
 
 use serde_json::Value;
 
+use crate::config::ReleaseChannel;
 use crate::deps::{DownloadEvent, download_to_file};
 use crate::launch::kill_ghost_runtimes;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DEFAULT_GITHUB_REPO: &str = "0v3rr/Tequesta";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseRelation {
+    /// The running build's tag.
+    Same,
+    /// A higher version number.
+    Newer,
+    /// A lower version number: installing it is a downgrade.
+    Older,
+    /// The same four numbers under another tag: a channel switch (stable <-> pre-release) or a
+    /// re-issued build.
+    Different,
+}
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -18,7 +32,22 @@ pub struct ReleaseInfo {
     pub download_url: String,
     pub asset_name: String,
     pub asset_size: Option<u64>,
-    pub is_newer: bool,
+    pub channel: ReleaseChannel,
+    /// The tag the running launcher was built from.
+    pub installed_tag: String,
+    pub relation: ReleaseRelation,
+}
+
+impl ReleaseInfo {
+    /// True when the fetched release is not the running build: an update, a downgrade or a
+    /// channel switch.
+    pub fn actionable(&self) -> bool {
+        self.relation != ReleaseRelation::Same
+    }
+
+    pub fn is_downgrade(&self) -> bool {
+        self.relation == ReleaseRelation::Older
+    }
 }
 
 pub enum UpdateEvent {
@@ -93,6 +122,9 @@ fn parse_github_slug(url: &str) -> Option<String> {
 /// one it was running and offered no update (fixed 2026-11-29).
 fn parse_ver(s: &str) -> [u32; 4] {
     let clean = s.trim().trim_start_matches(['v', 'V']);
+    // `-pre` and the `-dev.<date>.<sha>` build metadata are not version components:
+    // `0.1.7-dev.20261201.abc` is 0.1.7, not 0.1.7.20261201.
+    let clean = clean.split(['-', '+']).next().unwrap_or(clean);
     let mut out = [0u32; 4];
     for (i, part) in clean.split('.').take(4).enumerate() {
         out[i] = part
@@ -105,60 +137,120 @@ fn parse_ver(s: &str) -> [u32; 4] {
     out
 }
 
-pub fn spawn_check_release(repo_slug: String, tx: mpsc::Sender<UpdateEvent>) {
+pub fn spawn_check_release(
+    repo_slug: String,
+    channel: ReleaseChannel,
+    tx: mpsc::Sender<UpdateEvent>,
+) {
     std::thread::spawn(move || {
-        let res = check_release_inner(&repo_slug);
+        let res = check_release_inner(&repo_slug, channel);
         let _ = tx.send(UpdateEvent::Checked(res));
     });
 }
 
-fn check_release_inner(repo_slug: &str) -> Result<ReleaseInfo, String> {
-    let api = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
-    let resp = ureq::get(&api)
+fn check_release_inner(repo_slug: &str, channel: ReleaseChannel) -> Result<ReleaseInfo, String> {
+    let path = match channel {
+        ReleaseChannel::Stable => "releases/latest",
+        ReleaseChannel::PreRelease => "releases?per_page=10",
+    };
+    let api = format!("https://api.github.com/repos/{repo_slug}/{path}");
+    let val = github_json(&api, repo_slug)?;
+
+    match channel {
+        ReleaseChannel::Stable => release_from_json(&val, channel),
+        ReleaseChannel::PreRelease => release_from_json(first_installable_release(&val)?, channel),
+    }
+}
+
+/// GitHub lists releases newest first, drafts included: the first published one that carries a
+/// `.zip` is the newest build the pre-release channel can install.
+fn first_installable_release(releases: &Value) -> Result<&Value, String> {
+    let list = releases
+        .as_array()
+        .ok_or_else(|| "GitHub returned no release list.".to_owned())?;
+    list.iter()
+        .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
+        .find(|r| zip_asset(r).is_some())
+        .ok_or_else(|| "No published release with a .zip asset.".to_owned())
+}
+
+fn github_json(api: &str, repo_slug: &str) -> Result<Value, String> {
+    let resp = ureq::get(api)
         .set("User-Agent", "Tequesta-Launcher")
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("GitHub API error ({repo_slug}): {e}"))?;
-    let val: Value = resp
-        .into_json()
-        .map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
-    let tag = val
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "No tag_name in latest release.".to_owned())?
-        .to_owned();
+    resp.into_json()
+        .map_err(|e| format!("Invalid GitHub JSON: {e}"))
+}
 
-    let assets = val
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "No assets in latest release.".to_owned())?;
-
+/// Picks the `.zip` asset to install (`win64` preferred), if the release carries one.
+fn zip_asset(val: &Value) -> Option<(String, String, Option<u64>)> {
+    let assets = val.get("assets")?.as_array()?;
     let mut chosen: Option<(String, String, Option<u64>)> = None;
     for a in assets {
-        let Some(name) = a.get("name").and_then(|v| v.as_str()) else { continue };
+        let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
         if !name.to_ascii_lowercase().ends_with(".zip") {
             continue;
         }
-        let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else { continue };
+        let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
         let size = a.get("size").and_then(|v| v.as_u64());
         chosen = Some((url.to_owned(), name.to_owned(), size));
         if name.to_ascii_lowercase().contains("win64") {
             break;
         }
     }
+    chosen
+}
 
+fn release_from_json(val: &Value, channel: ReleaseChannel) -> Result<ReleaseInfo, String> {
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "No tag_name in release.".to_owned())?
+        .to_owned();
     let (download_url, asset_name, asset_size) =
-        chosen.ok_or_else(|| "No .zip release asset found.".to_owned())?;
-    let current = parse_ver(env!("TEQUESTA_VERSION"));
-    let latest = parse_ver(&tag);
+        zip_asset(val).ok_or_else(|| "No .zip release asset found.".to_owned())?;
+    let installed_tag = env!("TEQUESTA_VERSION").to_owned();
+    let relation = classify_tags(&installed_tag, &tag);
 
     Ok(ReleaseInfo {
         tag,
         download_url,
         asset_name,
         asset_size,
-        is_newer: latest > current,
+        channel,
+        installed_tag,
+        relation,
     })
+}
+
+/// `v0.1.7-pre` and `0.1.7` read as the same four numbers, so a plain `>` cannot tell a
+/// channel switch from a re-run. Compare the tags themselves first, then order by version.
+fn classify_tags(installed: &str, remote: &str) -> ReleaseRelation {
+    if normalize_tag(installed) == normalize_tag(remote) {
+        return ReleaseRelation::Same;
+    }
+    let installed = parse_ver(installed);
+    let remote = parse_ver(remote);
+    if remote > installed {
+        ReleaseRelation::Newer
+    } else if remote < installed {
+        ReleaseRelation::Older
+    } else {
+        ReleaseRelation::Different
+    }
+}
+
+fn normalize_tag(tag: &str) -> String {
+    tag.trim()
+        .trim_start_matches(['v', 'V'])
+        .trim()
+        .to_ascii_lowercase()
 }
 
 pub fn spawn_apply_binary_update(
@@ -180,6 +272,16 @@ fn apply_binary_update_inner(
     let exe_dir = exe_path
         .parent()
         .ok_or_else(|| "Cannot determine launcher directory.".to_owned())?;
+    let action = match info.relation {
+        ReleaseRelation::Older => "Downgrading to",
+        ReleaseRelation::Different => "Switching to",
+        _ => "Updating to",
+    };
+    let _ = tx.send(UpdateEvent::Log(format!(
+        "{action} {} ({} channel)...",
+        info.tag,
+        info.channel.label()
+    )));
     let _ = tx.send(UpdateEvent::Log(format!("Downloading {}...", info.asset_name)));
 
     let tmp_zip = std::env::temp_dir().join("tequesta-release-update.zip");
@@ -243,7 +345,11 @@ fn apply_binary_update_inner(
         let _ = Command::new(&new_exe).current_dir(exe_dir).spawn();
         std::process::exit(0);
     }
-    Ok(format!("Updated to {} successfully.", info.tag))
+    Ok(format!(
+        "Installed {} ({} channel) successfully.",
+        info.tag,
+        info.channel.label()
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -361,7 +467,11 @@ fn stream_cmd(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ver;
+    use serde_json::{Value, json};
+
+    use super::{
+        ReleaseRelation, classify_tags, first_installable_release, normalize_tag, parse_ver,
+    };
 
     /// The fourth number counts: 0.1.4.2 is newer than 0.1.4.1 (it was not, while versions
     /// were read as three numbers, and the launcher offered no update from 0.1.4.1 on).
@@ -370,11 +480,83 @@ mod tests {
         assert!(parse_ver("v0.1.4.2") > parse_ver("0.1.4.1"));
         assert!(parse_ver("0.1.4.1") > parse_ver("0.1.4"));
         // A pre-release reads as its four numbers (`0.1.7-pre` is 0.1.7.0); GitHub's
-        // `/releases/latest` is what keeps it from being offered, not the parser.
+        // `/releases/latest` is what keeps it from being offered on the stable channel, not
+        // the parser.
         assert_eq!(parse_ver("v0.1.7-pre"), [0, 1, 7, 0]);
         assert!(parse_ver("v0.1.7-pre") > parse_ver("0.1.6"));
         assert_eq!(parse_ver("v0.2"), [0, 2, 0, 0]);
         assert_eq!(parse_ver("0.1.4.1-dev.20261129.abc"), [0, 1, 4, 1]);
+        // The dev date must not land in the fourth version slot.
+        assert_eq!(parse_ver("0.1.7-dev.20261201.abc"), [0, 1, 7, 0]);
         assert_eq!(parse_ver(""), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn tags_compare_ignoring_the_v_prefix_and_case() {
+        assert_eq!(normalize_tag(" v0.1.7-PRE "), "0.1.7-pre");
+        assert_eq!(normalize_tag("0.1.7"), "0.1.7");
+    }
+
+    /// The case the old `is_newer` could not see: `v0.1.7-pre` and `v0.1.7` are numerically
+    /// equal, so returning to stable (and re-issued pre-releases) needs the tag comparison.
+    #[test]
+    fn switching_channels_is_not_a_version_upgrade() {
+        assert_eq!(
+            classify_tags("0.1.7-pre", "v0.1.7"),
+            ReleaseRelation::Different
+        );
+        assert_eq!(classify_tags("0.1.7", "v0.1.7"), ReleaseRelation::Same);
+        assert_eq!(
+            classify_tags("0.1.7-pre", "v0.1.7-pre"),
+            ReleaseRelation::Same
+        );
+        assert_eq!(classify_tags("0.1.6", "v0.1.7-pre"), ReleaseRelation::Newer);
+        assert_eq!(classify_tags("v0.1.8-pre", "0.1.7"), ReleaseRelation::Older);
+        assert_eq!(
+            classify_tags("0.1.7-dev.20261201.abc", "v0.1.7"),
+            ReleaseRelation::Different
+        );
+    }
+
+    /// The pre-release channel takes the first published release, drafts and releases without a
+    /// `.zip` skipped (GitHub returns the list newest first).
+    #[test]
+    fn the_first_installable_non_draft_release_wins() {
+        let releases = json!([
+            {
+                "tag_name": "v0.2.0-pre",
+                "draft": true,
+                "assets": [zip("Tequesta-0.2.0-win64.zip")]
+            },
+            {
+                "tag_name": "v0.1.9-pre",
+                "draft": false,
+                "assets": [{ "name": "release-notes.txt" }]
+            },
+            {
+                "tag_name": "v0.1.8-pre",
+                "draft": false,
+                "prerelease": true,
+                "assets": [zip("Tequesta-0.1.8-win64.zip")]
+            },
+            {
+                "tag_name": "v0.1.7",
+                "draft": false,
+                "assets": [zip("Tequesta-0.1.7-win64.zip")]
+            }
+        ]);
+
+        let selected = first_installable_release(&releases).unwrap();
+        assert_eq!(selected["tag_name"], "v0.1.8-pre");
+
+        assert!(first_installable_release(&json!([])).is_err());
+    }
+
+    fn zip(name: &str) -> Value {
+        json!({
+            "name": name,
+            "browser_download_url": format!("https://example.invalid/{name}"),
+            "size": 12
+        })
     }
 }
