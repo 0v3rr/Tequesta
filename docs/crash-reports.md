@@ -14,6 +14,12 @@ in the browser filled in with it.
   (a failed device, a missing file), from `main` and from the bare `play` path
   (before the window is held, so the report exists even if the console is
   closed). Only the first error of a process writes one.
+- `crash::report_crash(kind, text)` → the same report for an exception of the
+  title's own code that nobody handled (an access violation, a breakpoint a
+  title asserts with), called from `victory_loader::crash::report` when it is
+  about to end the process. It also appends to `crashes.log`, which is kept
+  below 512 KiB (the oldest half is dropped past that). Only the first crash of
+  a process writes one.
 
 The launcher starts the runtime with a dedicated `VICTORY_LOG_FILE`
 (`tequesta-<stamp>-runtime.log`, beside its own capture), so the report always
@@ -25,7 +31,7 @@ The file is `crash-<YYYYMMDD-HHMMSS>.txt` **beside the run's log**
 | line | what |
 |---|---|
 | `tequesta=` | the build (`TEQUESTA_APP_VERSION`, which the launcher passes; its own crate version otherwise) |
-| `kind=` | `panic`, `error`, or `killed` (the launcher's fallback when nothing wrote a report) |
+| `kind=` | `panic`, `error`, `crash` (an exception of the title's), or `killed` (the launcher's fallback when nothing wrote a report) |
 | `os=`, `cpu=` | platform, core count, `PROCESSOR_IDENTIFIER` |
 | `log=` | the log's path |
 | `thread=`, `message=` | where it happened, and what it said |
@@ -38,9 +44,10 @@ The file is `crash-<YYYYMMDD-HHMMSS>.txt` **beside the run's log**
 
 On `GameEvent::Exited` with a non-zero code the launcher finds the newest
 `crash-*.txt` beside the log **written since the run started** (or writes a
-`kind=killed` summary itself), appends the end of `launcher.log` and of the
-title's `crashes.log` when one exists, and opens a window: the failure's
-headline, the report, and five actions.
+`kind=killed` summary itself, naming the code: `0xC0000005` is an access
+violation, `0x887A0005` a removed card, and so on), appends the end of
+`launcher.log` and of the title's `crashes.log` when one exists, and opens a
+window: the failure's headline, the report, and five actions.
 
 - **Open a GitHub issue** - `https://github.com/<slug>/issues/new?labels=crash&title=…&body=…`,
   opened in the default browser. The body keeps the head of the report, the

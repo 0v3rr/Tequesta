@@ -13,12 +13,15 @@ jobs:
       - uses: actions/github-script@v7
         env:
           REPLY: |
-            Please attach both logs from the run that went wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
+            Please attach a report from the run that went wrong. Without it we can only guess.
 
-            1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or `victory-nvidia-<date>-<time>.log` (from the script launcher). The window shows its path at the start, on the line `Log: ...`.
-            2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and, if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+            1. In the Tequesta launcher, when the run ends with an error, click **Save report...** and attach the zip it writes. It holds the run's log, the crash log, the GPU lines and the settings.
 
-            Also say which GPU, Windows version (10 or 11)
+            2. If the window is gone, the files are still there (paste `%LOCALAPPDATA%` into the address bar of File Explorer):
+               - the run's log and the crash report: `%LOCALAPPDATA%\victory\logs\` (`tequesta-<date>.log`, `tequesta-<date>-runtime.log`, and `crash-<date>-<time>.txt` beside them);
+               - the crash log: `%LOCALAPPDATA%\victory\data\7952987A\crashes.log`.
+
+            Also say which GPU, the Windows version (10 or 11), and which console profile and upscaler were selected.
         with:
           script: |
             const body = context.payload.issue.body || '';

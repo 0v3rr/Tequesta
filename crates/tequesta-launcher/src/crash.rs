@@ -25,6 +25,30 @@ const SUMMARY_LOG_LINES: usize = 150;
 /// Lines of `crashes.log` kept in the summary and the issue body.
 const CRASH_LOG_LINES: usize = 40;
 
+/// What an exit code says about the run, in words. The number alone makes every
+/// report read like a guess ("killed from outside"), when in fact the codes name
+/// the failure: an exception of the title's own code, or DXGI handing the device
+/// back. The codes are the ones the reports carry.
+pub fn exit_code_name(code: i32) -> &'static str {
+    match code as u32 {
+        0xC000_0005 => "an access violation in the title's own code",
+        0xC000_001D => "an uncaught C++ exception in the title",
+        0xC000_00FD => "a stack overflow in the title",
+        0xC000_0409 => "a fail-fast: the title overran its stack or corrupted its heap",
+        0x8000_0003 => "a breakpoint: the title failed an assertion",
+        0x8007_000E => "the host ran out of memory (E_OUTOFMEMORY)",
+        0x887A_0005 => "the card was removed (DXGI_ERROR_DEVICE_REMOVED)",
+        0x887A_0006 => "the card stopped answering (DXGI_ERROR_DEVICE_HUNG)",
+        0x887A_0007 => "the card was reset (DXGI_ERROR_DEVICE_RESET)",
+        _ => "killed from outside, or the card was removed or hung",
+    }
+}
+
+/// The exit code as the reports write it (`0xC0000005`).
+fn exit_code_hex(code: i32) -> String {
+    format!("0x{:08X}", code as u32)
+}
+
 pub struct CrashDialog {
     pub code: i32,
     /// The whole report (`crash-*.txt`), plus the launcher's and the title's
@@ -65,9 +89,10 @@ impl CrashDialog {
         };
         let mut report = if report.is_empty() {
             format!(
-                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} and left no crash report \
-                 (killed from outside, or the card was removed or hung).\n",
-                env!("TEQUESTA_VERSION")
+                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} ({}) and left no crash report: {}.\n",
+                env!("TEQUESTA_VERSION"),
+                exit_code_hex(code),
+                exit_code_name(code)
             )
         } else {
             report
@@ -157,7 +182,12 @@ impl CrashDialog {
         if !get("thread").is_empty() {
             out.push_str(&format!("- Thread: `{}`\n", get("thread")));
         }
-        out.push_str(&format!("- Exit code: `{}`\n", self.code));
+        out.push_str(&format!(
+            "- Exit code: `{}` ({}) — {}\n",
+            self.code,
+            exit_code_hex(self.code),
+            exit_code_name(self.code)
+        ));
 
         out.push_str("\n## System\n");
         let os = get("os");
@@ -629,6 +659,32 @@ mod tests {
     fn the_headline_is_the_kind_and_the_message() {
         let d = dialog("tequesta=0.1.8-beta.1\nkind=panic\nmessage=called `Option::unwrap()` on a `None` value\n");
         assert_eq!(d.headline(), "panic: called `Option::unwrap()` on a `None` value");
+    }
+
+    #[test]
+    fn the_fallback_names_the_exit_code_instead_of_blaming_the_card() {
+        let d = CrashDialog::find(None, -1_073_741_819, None, None);
+        let headline = d.headline();
+        assert!(headline.starts_with("killed:"), "{headline}");
+        assert!(headline.contains("0xC0000005"), "{headline}");
+        assert!(headline.contains("access violation"), "{headline}");
+        assert!(!headline.contains("card was removed"), "{headline}");
+    }
+
+    #[test]
+    fn the_summary_names_the_exit_code() {
+        let mut d = dialog("kind=crash\nmessage=boom\n");
+        d.code = -2_147_483_645;
+        let markdown = d.summary_markdown();
+        assert!(
+            markdown.contains("`-2147483645` (0x80000003) — a breakpoint"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_exit_code_keeps_the_old_guess() {
+        assert_eq!(exit_code_name(1), "killed from outside, or the card was removed or hung");
     }
 
     #[test]

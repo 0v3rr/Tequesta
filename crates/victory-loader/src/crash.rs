@@ -45,6 +45,10 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// The crash log's largest size. Past it the oldest half is dropped: a title can
+/// fail many times in a session, and the file travels with every report.
+const LOG_MAX_BYTES: u64 = 512 << 10;
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -76,10 +80,31 @@ fn append_to_log(text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    if let Ok(meta) = std::fs::metadata(file)
+        && meta.len() > LOG_MAX_BYTES
+    {
+        trim_log(file, meta.len());
+    }
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
         let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
     }
+}
+
+/// Drops the oldest half of a crash log that grew past [`LOG_MAX_BYTES`],
+/// starting at a line boundary so the file still begins with a whole report.
+fn trim_log(file: &std::path::Path, len: u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(file) else { return };
+    if f.seek(SeekFrom::Start(len / 2)).is_err() {
+        return;
+    }
+    let mut tail = Vec::new();
+    if f.read_to_end(&mut tail).is_err() {
+        return;
+    }
+    let from = tail.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+    let _ = std::fs::write(file, &tail[from..]);
 }
 
 /// The title's last lines of debug output, kept for crash reports.
@@ -624,6 +649,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        // The launcher offers to send a report: an exception of the title's that
+        // nobody handled is one too, so it leaves the same `crash-<stamp>.txt` a
+        // panic does beside the log (it used to leave only `crashes.log`).
+        if let Some(path) = victory_core::crash::report_crash("crash", text.trim_end()) {
+            eprintln!("tequesta: crash report written to {}", path.display());
+        }
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
@@ -797,6 +828,26 @@ mod tests {
         // SAFETY: a non-null entry belongs to `image`, which the lookup wrote,
         // and `BeginAddress` is an offset into that image.
         Some(image + u64::from(unsafe { (*entry).BeginAddress }))
+    }
+
+    #[test]
+    fn a_crash_log_past_the_cap_keeps_its_newest_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crashes.log");
+        let mut text = String::from("unix time 1, process 1\noldest report\n");
+        for i in 0..(LOG_MAX_BYTES / 16) {
+            text.push_str(&format!("padding {i:08}\n"));
+        }
+        text.push_str("unix time 2, process 2\nnewest report\n");
+        std::fs::write(&path, &text).unwrap();
+        let len = text.len() as u64;
+        assert!(len > LOG_MAX_BYTES, "{len} is over the cap");
+        trim_log(&path, len);
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("newest report"));
+        assert!(!kept.contains("oldest report"), "the oldest half goes");
+        assert!(kept.starts_with("padding "), "it starts on a whole line: {:?}", &kept[..12]);
+        assert!((kept.len() as u64) <= len / 2 + 64, "{} of {len}", kept.len());
     }
 
     #[test]

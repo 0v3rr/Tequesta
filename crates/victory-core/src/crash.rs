@@ -3,6 +3,10 @@
 //! project's issue tracker. Nothing is sent by itself, and nothing here
 //! contacts the network.
 //!
+//! A panic of ours and an error return each write one ([`install`],
+//! [`report_error`]); so does an exception of the title's own code that nobody
+//! handled ([`report_crash`]), which the loader reports.
+//!
 //! The report holds what a developer asks for first: the build, the panic or
 //! the error, the thread and the backtrace, the host's lines of the log (GPU,
 //! driver, shader model), the `VICTORY_*` settings and the tail of the log.
@@ -62,6 +66,24 @@ pub fn report_error(error: &dyn Display) -> Option<PathBuf> {
     let name = std::thread::current();
     let name = name.name().unwrap_or("unnamed").to_owned();
     write("error", &name, &format!("{error:#}"), None)
+}
+
+/// A crash of the title's own code: an exception nobody handled (an access
+/// violation, a breakpoint a title asserts with). It is not a panic of ours,
+/// so the panic hook never sees it and the run used to leave only
+/// `crashes.log`; this writes the same report a panic does, once per process.
+///
+/// `message` is the text the caller already built (the faulting instruction,
+/// the registers and the frames), so it is passed whole.
+pub fn report_crash(kind: &str, message: &str) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let name = std::thread::current();
+    let name = name.name().unwrap_or("unnamed").to_owned();
+    write(kind, &name, message, None)
 }
 
 /// Where reports are written: beside the run's log when it has one, else
@@ -202,21 +224,48 @@ fn stamp() -> String {
 mod tests {
     use super::*;
 
+    /// The tests that set `VICTORY_LOG_FILE` take turns: `cargo test` runs them
+    /// in parallel threads of one process, and they share the environment.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_report_names_the_build_and_keeps_the_log_tail() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("run.log");
         std::fs::write(&log, "first line\nsecond line\n").unwrap();
-        // SAFETY: the test runs alone in this process for this variable.
+        let env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test of this module holds `ENV`.
         unsafe { std::env::set_var("VICTORY_LOG_FILE", &log) };
         let path = report_error(&"something failed").expect("a report");
         let text = std::fs::read_to_string(&path).unwrap();
         unsafe { std::env::remove_var("VICTORY_LOG_FILE") };
+        drop(env);
         assert_eq!(path.parent(), Some(dir.path()));
         assert!(text.contains("kind=error"));
         assert!(text.contains("message=something failed"));
         assert!(text.contains("second line"), "the log tail is in the report");
         assert!(text.contains("tequesta="));
+    }
+
+    #[test]
+    fn a_title_crash_writes_one_report_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("run.log");
+        std::fs::write(&log, "the log's last line\n").unwrap();
+        let env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test of this module holds `ENV`.
+        unsafe { std::env::set_var("VICTORY_LOG_FILE", &log) };
+        let path = report_crash("crash", "VIctory: unhandled exception 0xc0000005\n  #0 title+0x1").unwrap();
+        let second = report_crash("crash", "again");
+        unsafe { std::env::remove_var("VICTORY_LOG_FILE") };
+        drop(env);
+        assert_eq!(path.parent(), Some(dir.path()));
+        assert_eq!(second, None, "one report per process");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("kind=crash"));
+        assert!(text.contains("message=VIctory: unhandled exception 0xc0000005"));
+        assert!(text.contains("message=  #0 title+0x1"), "the frames are kept whole");
+        assert!(text.contains("the log's last line"), "the log tail is in the report");
     }
 
     #[test]
