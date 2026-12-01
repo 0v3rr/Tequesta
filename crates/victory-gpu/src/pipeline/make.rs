@@ -39,6 +39,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Wakes those waiting on this pipeline only, once `made` is set.
+    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -463,6 +465,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
+            completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -486,7 +489,9 @@ impl Pending {
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        let mut published = false;
         self.made.get_or_init(|| {
+            published = true;
             // A failed translation must complete this queue entry and wake its waiters:
             // a panic left `made` empty for ever and the worker thread gone with it.
             match catch_unwind(AssertUnwindSafe(build)) {
@@ -497,9 +502,9 @@ impl Pending {
                 }
             }
         });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        if published {
+            self.completion.notify();
+        }
     }
 }
 
@@ -538,8 +543,37 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Wakes only those waiting on the pipeline that published a result.
+/// The result itself (a PSO or a refusal) still lives in `made`.
+#[derive(Default)]
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    notifications: AtomicU64,
+}
+
+impl Completion {
+    /// Called once `made` is set. Serializes with the predicate check
+    /// immediately before a waiter releases this lock and sleeps.
+    fn notify(&self) {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+        self.done.notify_all();
+    }
+
+    fn wait(&self, started: Instant, budget: Duration, mut made: impl FnMut() -> bool) {
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !made() {
+            let rest = budget.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = self.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -695,16 +729,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    p.completion.wait(started, left, || p.made.get().is_some());
     let waited = started.elapsed().min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -992,6 +1017,56 @@ mod tests {
             #[cfg(windows)]
             translated: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn completing_one_pipeline_does_not_wake_another_pipelines_waiter() {
+        let wanted = Completion::default();
+        let other = Completion::default();
+        let ready = AtomicBool::new(false);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let ready = &ready;
+            let wanted = &wanted;
+            s.spawn(move || {
+                let mut entered = Some(entered);
+                wanted.wait(Instant::now(), Duration::from_secs(5), || {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                    }
+                    ready.load(Ordering::Relaxed)
+                });
+                finished.send(ready.load(Ordering::Relaxed)).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            // The waiter has released the exact lock at least once.
+            drop(wanted.lock.lock().unwrap());
+            other.notify();
+            assert_eq!(other.notifications.load(Ordering::Relaxed), 1);
+            assert_eq!(wanted.notifications.load(Ordering::Relaxed), 0);
+            ready.store(true, Ordering::Relaxed);
+            wanted.notify();
+            assert!(results.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(wanted.notifications.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn completion_observes_a_result_already_there_and_keeps_its_budget() {
+        let completion = Completion::default();
+        let ready = AtomicBool::new(false);
+        let began = Instant::now();
+        let budget = Duration::from_millis(10);
+        completion.wait(began, budget, || ready.load(Ordering::Relaxed));
+        assert!(began.elapsed() >= budget);
+        ready.store(true, Ordering::Relaxed);
+        let mut calls = 0;
+        completion.wait(Instant::now(), budget, || {
+            calls += 1;
+            ready.load(Ordering::Relaxed)
+        });
+        assert_eq!(calls, 1);
     }
 
     #[test]

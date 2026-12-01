@@ -416,6 +416,14 @@ enum Console {
     SeriesS,
 }
 
+/// The runtime's allocator. The title allocates from many threads in short
+/// bursts, which mimalloc serves from per-thread size classes. It lives in
+/// the binary, not in `victory-gpu`, so the library's tests and the other
+/// binaries keep the system allocator.
+#[cfg(windows)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     // A panic or an error leaves a report beside the run's log, for the launcher to offer.
     victory_core::crash::install();
