@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use crate::config::{
-    CONSOLE_VAR, DLSS_VAR, FG_TYPE_VAR, FPS_VAR, FRAMEGEN_VAR, PRESET_VAR, S_RES_VAR,
-    VictorySettings, X_RES_VAR,
+    DLSS_VAR, FG_TYPE_VAR, FPS_VAR, FRAMEGEN_VAR, PRESET_VAR, RES_VAR, VictorySettings,
 };
 use crate::deps::DepsStatus;
 
@@ -227,18 +226,11 @@ pub fn build_launch_env(
         env.insert(k.to_owned(), v.to_owned());
     }
 
-    let console = match settings.get(CONSOLE_VAR) {
-        "series-s" => "series-s".to_owned(),
-        _ => "series-x".to_owned(),
-    };
-    let res = match settings.get(X_RES_VAR) {
+    let console = "series-x".to_owned();
+    let res = match settings.get(RES_VAR) {
         "1080to1440" => "1080to1440",
         "4k" => "4k",
         _ => "1440",
-    };
-    let s_res = match settings.get(S_RES_VAR) {
-        "1080" | "720" | "626" | "540" | "360" => settings.get(S_RES_VAR),
-        _ => "540",
     };
     let dlss = match settings.get(DLSS_VAR) {
         "off" | "dlaa" | "quality" | "balanced" | "performance" | "ultraperformance" => {
@@ -264,12 +256,10 @@ pub fn build_launch_env(
         .filter(|&n| (1..=1000).contains(&n))
         .unwrap_or(1000);
 
-    if console == "series-x" {
-        if res == "1440" {
-            env.insert("VICTORY_NATIVE_1440P".to_owned(), "1".to_owned());
-        } else if res == "1080to1440" {
-            env.insert("VICTORY_RENDER_1080P".to_owned(), "1".to_owned());
-        }
+    if res == "1440" {
+        env.insert("VICTORY_NATIVE_1440P".to_owned(), "1".to_owned());
+    } else if res == "1080to1440" {
+        env.insert("VICTORY_RENDER_1080P".to_owned(), "1".to_owned());
     }
 
     // DLSS only with every file it needs: a Streamline folder without
@@ -338,9 +328,7 @@ pub fn build_launch_env(
     }
 
     env.insert(PRESET_VAR.to_owned(), settings.get(PRESET_VAR).to_owned());
-    env.insert(CONSOLE_VAR.to_owned(), console.clone());
-    env.insert(X_RES_VAR.to_owned(), res.to_owned());
-    env.insert(S_RES_VAR.to_owned(), s_res.to_owned());
+    env.insert(RES_VAR.to_owned(), res.to_owned());
     env.insert(
         DLSS_VAR.to_owned(),
         if env.get("VICTORY_DLSS").is_some_and(|v| v == "1") {

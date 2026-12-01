@@ -16,6 +16,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::hardware::Hardware;
+
 /// The longest issue body a browser accepts in a URL without cutting it.
 const BODY_CHARS: usize = 6000;
 /// Bytes of a file read for a tail.
@@ -141,12 +143,42 @@ fn access_violation_name(module: Option<&str>) -> String {
     format!("an access violation in {owner} ({module})")
 }
 
-/// [`exit_code_name`] with the faulting module when the report names one.
-fn exit_code_name_with(code: i32, module: Option<&str>) -> String {
+/// [`exit_code_name`] with the faulting module when the report names one, or
+/// with the out-of-memory wording when the logs carry the allocator's line.
+fn exit_code_name_with(code: i32, module: Option<&str>, oom: Option<&str>) -> String {
     match code as u32 {
         0xC000_0005 => access_violation_name(module),
+        // Rust's allocator aborts with the same code as a corrupted heap; only
+        // the allocation line tells the two apart.
+        0xC000_0409 => oom.map_or_else(|| exit_code_name(code).to_owned(), str::to_owned),
         _ => exit_code_name(code).to_owned(),
     }
+}
+
+/// The allocation size from Rust's `memory allocation of <n> bytes failed`,
+/// which the allocator prints just before aborting with `0xC0000409`.
+fn oom_allocation(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let start = line.find("memory allocation of ")? + "memory allocation of ".len();
+        let rest = &line[start..];
+        let end = rest.find(" bytes failed")?;
+        let size = rest[..end].trim();
+        (!size.is_empty() && size.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| size.to_owned())
+    })
+}
+
+/// The crash in words when the allocator failed instead of the heap being
+/// corrupted: what ran out, and what the player can do about it.
+fn oom_description(size: Option<&str>) -> String {
+    let failed = match size {
+        Some(size) => format!("memory allocation of {size} bytes failed"),
+        None => "memory allocation failed".to_owned(),
+    };
+    format!(
+        "Out of Memory (RAM / Windows commit limit exhausted): {failed}. \
+         Lower the graphics preset or check the Windows page file size."
+    )
 }
 
 /// The exit code as the reports write it (`0xC0000005`).
@@ -165,6 +197,12 @@ pub struct CrashDialog {
     pub settings_path: Option<PathBuf>,
     /// The title's `crashes.log`, when one from this run was found.
     pub crashes_path: Option<PathBuf>,
+    /// The crash as an out-of-memory abort, when the logs show Rust's
+    /// allocator failing rather than a corrupted heap.
+    pub oom: Option<String>,
+    /// The machine the launcher detected, for `report.md` when the runtime's
+    /// report does not carry the GPU.
+    pub hardware: Option<Hardware>,
     pub status: String,
 }
 
@@ -182,6 +220,7 @@ impl CrashDialog {
         code: i32,
         started: Option<SystemTime>,
         settings: Option<&Path>,
+        hardware: Option<&Hardware>,
     ) -> Self {
         let dir = log_path.and_then(Path::parent);
         let newest = dir.and_then(|dir| newest_report(dir, started));
@@ -204,12 +243,18 @@ impl CrashDialog {
         let module = faulting_module(&report)
             .or_else(|| faulting_module(&launcher_tail))
             .or_else(|| faulting_module(&crash_tail));
+        // The allocator's own line outranks the generic `0xC0000409` wording:
+        // an allocation failure is not a corrupted heap.
+        let oom = [&report, &launcher_tail, &crash_tail]
+            .into_iter()
+            .find_map(|text| oom_allocation(text))
+            .map(|size| oom_description(Some(&size)));
         let mut report = if report.is_empty() {
             format!(
                 "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} ({}) and left no crash report: {}.\n",
                 env!("TEQUESTA_VERSION"),
                 exit_code_hex(code),
-                exit_code_name_with(code, module.as_deref())
+                exit_code_name_with(code, module.as_deref(), oom.as_deref())
             )
         } else {
             report
@@ -224,6 +269,8 @@ impl CrashDialog {
             log_path: log_path.map(Path::to_path_buf),
             settings_path,
             crashes_path,
+            oom,
+            hardware: hardware.cloned(),
             status: String::new(),
         }
     }
@@ -239,7 +286,15 @@ impl CrashDialog {
         };
         let kind = get("kind");
         let message = get("message");
-        let message = if message.is_empty() { format!("exit code {}", self.code) } else { message };
+        let message = if message.is_empty() {
+            self.oom.clone().unwrap_or_else(|| format!("exit code {}", self.code))
+        } else if let Some(oom) = &self.oom
+            && message.to_ascii_lowercase().contains("fail-fast")
+        {
+            oom.clone()
+        } else {
+            message
+        };
         format!("{kind}: {message}")
     }
 
@@ -275,7 +330,11 @@ impl CrashDialog {
             .iter()
             .filter_map(|line| line.strip_prefix("setting="))
             .collect();
-        let first = messages.first().copied().unwrap_or("the run failed");
+        let first = messages
+            .first()
+            .copied()
+            .or(self.oom.as_deref())
+            .unwrap_or("the run failed");
         let kind = get("kind");
         let mut out = String::new();
         out.push_str(&format!("# [crash] {kind}: {first}\n\n"));
@@ -297,7 +356,11 @@ impl CrashDialog {
             "- Exit code: `{}` ({}) — {}\n",
             self.code,
             exit_code_hex(self.code),
-            exit_code_name_with(self.code, faulting_module(&self.report).as_deref())
+            exit_code_name_with(
+                self.code,
+                faulting_module(&self.report).as_deref(),
+                self.oom.as_deref()
+            )
         ));
 
         out.push_str("\n## System\n");
@@ -313,7 +376,24 @@ impl CrashDialog {
             out.push_str(&format!("- CPU: {}\n", get("cpu")));
         }
         if hosts.is_empty() {
-            out.push_str("- GPU / driver: not in the report\n");
+            // The runtime's report only carries `host=` lines when its log had
+            // them; fall back to what the launcher detected itself.
+            match &self.hardware {
+                Some(hw) => {
+                    let gpu = hw.gpu.as_deref().unwrap_or("unknown GPU");
+                    out.push_str(&format!(
+                        "- GPU / driver: {gpu} (detected by the launcher; driver not in the log)\n"
+                    ));
+                    if let Some(vram) = hw.vram_gib() {
+                        out.push_str(&format!("- VRAM: {vram:.0} GB dedicated\n"));
+                    }
+                    out.push_str(&format!("- RAM: {:.0} GB total\n", hw.ram_gib()));
+                    if get("cpus").is_empty() {
+                        out.push_str(&format!("- CPU threads: {}\n", hw.cores));
+                    }
+                }
+                None => out.push_str("- GPU / driver: not in the report\n"),
+            }
         } else {
             for line in &hosts {
                 out.push_str(&format!("- {line}\n"));
@@ -322,12 +402,20 @@ impl CrashDialog {
 
         out.push_str("\n## Error\n```text\n");
         if messages.is_empty() {
-            out.push_str("(no message)\n");
+            if self.oom.is_none() {
+                out.push_str("(no message)\n");
+            }
         } else {
             for line in &messages {
                 out.push_str(line);
                 out.push('\n');
             }
+        }
+        if let Some(oom) = &self.oom
+            && !messages.iter().any(|line| line.contains("Out of Memory"))
+        {
+            out.push_str(oom);
+            out.push('\n');
         }
         out.push_str("```\n");
 
@@ -762,6 +850,8 @@ mod tests {
             log_path: None,
             settings_path: None,
             crashes_path: None,
+            oom: None,
+            hardware: None,
             status: String::new(),
         }
     }
@@ -774,7 +864,7 @@ mod tests {
 
     #[test]
     fn the_fallback_names_the_exit_code_instead_of_blaming_the_card() {
-        let d = CrashDialog::find(None, -1_073_741_819, None, None);
+        let d = CrashDialog::find(None, -1_073_741_819, None, None, None);
         let headline = d.headline();
         assert!(headline.starts_with("killed:"), "{headline}");
         assert!(headline.contains("0xC0000005"), "{headline}");
@@ -847,6 +937,55 @@ mod tests {
     #[test]
     fn an_unknown_exit_code_keeps_the_old_guess() {
         assert_eq!(exit_code_name(1), "killed from outside, or the card was removed or hung");
+    }
+
+    #[test]
+    fn an_oom_abort_names_the_failed_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("run.log");
+        std::fs::write(
+            &log,
+            "runtime started\nthread 'main' panicked\nmemory allocation of 1636992 bytes failed\n",
+        )
+        .unwrap();
+        let since = SystemTime::now() - std::time::Duration::from_secs(60);
+        let d = CrashDialog::find(Some(&log), -1_073_740_791, Some(since), None, None);
+        let headline = d.headline();
+        assert!(headline.contains("Out of Memory"), "{headline}");
+        assert!(headline.contains("1636992"), "{headline}");
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("0xC0000409"), "{markdown}");
+        assert!(markdown.contains("Out of Memory"), "{markdown}");
+        assert!(markdown.contains("1636992"), "{markdown}");
+        assert!(markdown.contains("graphics preset"), "{markdown}");
+        assert!(markdown.contains("page file"), "{markdown}");
+        assert!(!markdown.contains("a fail-fast"), "{markdown}");
+    }
+
+    #[test]
+    fn a_heap_corruption_still_keeps_the_fail_fast_wording() {
+        let mut d = dialog("kind=killed\nmessage=boom\n");
+        d.code = -1_073_740_791;
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("a fail-fast"), "{markdown}");
+        assert!(!markdown.contains("Out of Memory"), "{markdown}");
+    }
+
+    #[test]
+    fn the_summary_uses_detected_hardware_when_the_log_has_no_gpu() {
+        let mut d = dialog("kind=error\nmessage=boom\n");
+        d.hardware = Some(Hardware {
+            ram_bytes: 16 * 1024 * 1024 * 1024,
+            vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            gpu: Some("NVIDIA GeForce RTX 4060".to_owned()),
+            cores: 16,
+        });
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("NVIDIA GeForce RTX 4060"), "{markdown}");
+        assert!(markdown.contains("8 GB dedicated"), "{markdown}");
+        assert!(markdown.contains("16 GB total"), "{markdown}");
+        assert!(markdown.contains("CPU threads: 16"), "{markdown}");
+        assert!(!markdown.contains("not in the report"), "{markdown}");
     }
 
     #[test]

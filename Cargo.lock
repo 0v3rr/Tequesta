@@ -2688,6 +2688,8 @@ dependencies = [
  "tempfile",
  "toml 1.2.2+spec-1.1.0",
  "ureq",
+ "victory-presets",
+ "windows",
  "windows-sys 0.61.2",
  "winres",
  "zip",
@@ -3067,6 +3069,7 @@ dependencies = [
  "victory-core",
  "victory-formats",
  "victory-pipeline",
+ "victory-presets",
  "victory-shader",
  "windows",
  "windows-sys 0.61.2",
@@ -3123,6 +3126,10 @@ dependencies = [
  "tracing",
  "victory-core",
 ]
+
+[[package]]
+name = "victory-presets"
+version = "0.1.8-beta.1"
 
 [[package]]
 name = "victory-shader"

@@ -14,8 +14,10 @@
 //! start) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
-//! (DLSS mode, frame generation, frame rate, console, picture size), which it
+//! (DLSS mode, frame generation, resolution, frame rate, display), which it
 //! turns into the layer's switches; the others are the switches themselves.
+//! The performance presets (Low, Medium, High, Ultra, Custom) come from
+//! `victory-presets`, the same list the launcher applies.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
@@ -46,8 +48,8 @@ const MENU_W: u32 = 760;
 const MENU_H: u32 = 672;
 const PRESET_Y: u32 = 54;
 const PRESET_H: u32 = 34;
-const PRESET_W: u32 = 224;
-const PRESET_XS: [u32; 3] = [24, 268, 512];
+const PRESET_W: u32 = 140;
+const PRESET_XS: [u32; 5] = [24, 170, 316, 462, 608];
 const BODY_TOP: u32 = 110;
 const BODY_BOTTOM: u32 = 592;
 const SECTION_H: u32 = 20;
@@ -67,12 +69,8 @@ const ABOUT_PRELOAD: [&str; 3] = [
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
     "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
 ];
-const PRESET: &str = "VICTORY_MENU_PRESET";
-const ABOUT_PRESET: [&str; 3] = [
-    "MAX FPS FAVOURS SPEED, BALANCED RTX MIXES SPEED AND QUALITY,",
-    "QUALITY FAVOURS IMAGE DETAIL. PRESETS CHANGE LINKED OPTIONS.",
-    "CHANGES ARE SAVED TO THE SHARED VICTORY SETTINGS FILE.",
-];
+const PRESET: &str = victory_presets::PRESET_VAR;
+const ABOUT_PRESET: [&str; 3] = victory_presets::ABOUT;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
 /// of them while they are picked.
 const EXPORT: usize = 4;
@@ -130,11 +128,20 @@ enum MouseClick {
 
 fn section(item: &Item) -> &'static str {
     match item.var {
-        PRESET | DLSS | "VICTORY_DLSS_PRESET" | FRAMEGEN | "VICTORY_MENU_FG_TYPE" | MFG
-        | CONSOLE | X_RES | S_RES => "UPSCALING & FG",
+        PRESET | DLSS | "VICTORY_DLSS_PRESET" | FRAMEGEN | "VICTORY_MENU_FG_TYPE" | MFG => "UPSCALING & FG",
+        "VICTORY_MENU_RES" | "VICTORY_FULLSCREEN" | "VICTORY_TEARING" | "VICTORY_MENU_FPS"
+        | "VICTORY_DISPLAY_REFRESH" => "DISPLAY & WINDOW",
         "VICTORY_KBM_NATIVE" | "VICTORY_MOUSE_SENS" | "VICTORY_MOUSE_CAPTURE"
-        | "VICTORY_FPS_LINE" | "VICTORY_PANEL" | "VICTORY_FULLSCREEN" | "VICTORY_MNK"
-        | BINDS | "VICTORY_IME_ENGLISH" => "CONTROLS & HUD",
+        | "VICTORY_FPS_LINE" | "VICTORY_PANEL" | "VICTORY_MNK" | "VICTORY_KEYBOARD"
+        | "VICTORY_GAMEPAD_SHIM" | BINDS | "VICTORY_IME_ENGLISH" => "CONTROLS & HUD",
+        "VICTORY_TEXTURE_BUDGET_MB" | "VICTORY_VRAM_BUDGET_MB" | "VICTORY_TEXTURE_ROOM_PERCENT"
+        | "VICTORY_TEXTURE_STAGE_MB" | "VICTORY_TEXTURE_FIRST_UPLOAD_MB"
+        | "VICTORY_UPLOAD_POOL_MB" | "VICTORY_PIPELINE_WORKERS" | "VICTORY_PIPELINE_SLOW"
+        | "VICTORY_LEVELS_ON_DEMAND" | "VICTORY_UPLOAD_AHEAD" | "VICTORY_TEXTURE_STAGE_MS"
+        | "VICTORY_TEXTURE_CATCHUP" | "VICTORY_PRELUDE_UPLOADS" | "VICTORY_SLOT_EVICT"
+        | "VICTORY_SLOT_EVICT_PERCENT" | "VICTORY_ALLOCATOR_TRIM" | "VICTORY_BUDGET_PACK" => {
+            "MEMORY & TEXTURES"
+        }
         _ => "GRAPHICS",
     }
 }
@@ -162,20 +169,6 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
-/// The console, and the picture row of each: only the one of the console picked is shown.
-const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
-const X_RES: &str = "VICTORY_MENU_RES";
-const S_RES: &str = "VICTORY_MENU_S_RES";
-/// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
-/// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
-/// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
-const S_MODES: [(&str, &str); 5] =
-    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
-const ABOUT_S_RES: [&str; 3] = [
-    "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS, AND SETS ITS MODE: 1080 DLAA, 720",
-    "QUALITY, 626 BALANCED, 540 PERFORMANCE, 360 ULTRA PERF.",
-];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
@@ -209,17 +202,19 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
-    Item { var: PRESET, label: "PERFORMANCE PRESET", values: &[("max-fps", "MAX FPS"), ("balanced-rtx", "BALANCED RTX"), ("quality", "QUALITY")], live: false },
+    Item { var: PRESET, label: "PERFORMANCE PRESET", values: victory_presets::CHOICES, live: false },
     // Upscaling and frame generation; these choices are consumed by the launcher at the next start.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS MODE", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X RESOLUTION", values: &[("1440", "1440P"), ("1080to1440", "1080P TO 1440P"), ("4k", "4K")], live: false },
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    // Display: resolution, window mode, VSync and pacing (the launcher's own choices).
+    Item { var: "VICTORY_MENU_RES", label: "RESOLUTION", values: &[("1440", "1440P NATIVE"), ("1080to1440", "1080P TO 1440P"), ("4k", "4K")], live: false },
+    Item { var: "VICTORY_FULLSCREEN", label: "DISPLAY MODE", values: &[("", "WINDOWED"), ("1", "WINDOWED FULLSCREEN")], live: false },
+    Item { var: "VICTORY_TEARING", label: "VSYNC", values: &[("0", "ON (NO TEARING)"), ("", "OFF (TEARING)")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: "VICTORY_DISPLAY_REFRESH", label: "REFRESH RATE", values: &[("", "DEFAULT"), ("120", "120 HZ"), ("144", "144 HZ"), ("165", "165 HZ"), ("240", "240 HZ")], live: false },
     // Graphics and rendering.
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
@@ -249,13 +244,30 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // Memory, textures and pipelines: sized by the presets, adjustable here.
+    Item { var: "VICTORY_TEXTURE_BUDGET_MB", label: "TEXTURE BUDGET (MB)", values: &[("1024", "1024"), ("1536", "1536"), ("2048", "2048"), ("3072", "3072"), ("4096", "4096"), ("6144", "6144")], live: false },
+    Item { var: "VICTORY_VRAM_BUDGET_MB", label: "VRAM BUDGET (MB)", values: &[("4096", "4096"), ("6144", "6144"), ("8192", "8192"), ("9216", "9216"), ("10240", "10240"), ("12288", "12288"), ("14336", "14336")], live: false },
+    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "TEXTURE ROOM (%)", values: &[("72", "72"), ("78", "78"), ("80", "80"), ("82", "82"), ("84", "84"), ("86", "86"), ("90", "90")], live: false },
+    Item { var: "VICTORY_TEXTURE_STAGE_MB", label: "TEXTURE STAGE (MB)", values: &[("64", "64"), ("128", "128"), ("256", "256"), ("512", "512")], live: false },
+    Item { var: "VICTORY_TEXTURE_FIRST_UPLOAD_MB", label: "FIRST UPLOAD (MB)", values: &[("32", "32"), ("64", "64"), ("128", "128"), ("256", "256"), ("512", "512")], live: false },
+    Item { var: "VICTORY_UPLOAD_POOL_MB", label: "UPLOAD POOL (MB)", values: &[("256", "256"), ("512", "512"), ("1024", "1024"), ("2048", "2048")], live: false },
+    Item { var: "VICTORY_PIPELINE_WORKERS", label: "PIPELINE WORKERS", values: &[("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("8", "8"), ("10", "10"), ("12", "12"), ("14", "14"), ("16", "16")], live: false },
+    Item { var: "VICTORY_PIPELINE_SLOW", label: "PIPELINE SLOW LIMIT", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_LEVELS_ON_DEMAND", label: "LEVELS ON DEMAND", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_UPLOAD_AHEAD", label: "UPLOAD AHEAD", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_TEXTURE_STAGE_MS", label: "TEXTURE STAGE (MS)", values: &[("16", "16"), ("24", "24"), ("32", "32"), ("48", "48"), ("64", "64")], live: false },
+    Item { var: "VICTORY_TEXTURE_CATCHUP", label: "TEXTURE CATCH-UP", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_PRELUDE_UPLOADS", label: "PRELUDE UPLOADS", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_SLOT_EVICT", label: "SLOT EVICTION", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_SLOT_EVICT_PERCENT", label: "SLOT EVICT (%)", values: &[("70", "70"), ("75", "75"), ("80", "80"), ("85", "85"), ("90", "90")], live: false },
+    Item { var: "VICTORY_ALLOCATOR_TRIM", label: "ALLOCATOR TRIM", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_BUDGET_PACK", label: "BUDGET PACK", values: &[("1", "ON"), ("0", "OFF")], live: false },
     // Controls and HUD.
     Item { var: "VICTORY_KBM_NATIVE", label: "NATIVE KEYBOARD & MOUSE", values: &[("1", "ON (AZERTY / SCANCODES)"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_MOUSE_SENS", label: "MOUSE SENSITIVITY", values: &[("0.25", "0.25X"), ("0.5", "0.50X"), ("1", "1.00X"), ("2", "2.00X"), ("4", "4.00X"), ("8", "8.00X")], live: true },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "F2 MOUSE CAPTURE TOGGLE", values: &[("1", "ENABLED"), ("0", "DISABLED")], live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS LINE", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "PERFORMANCE HUD (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "DISPLAY MODE", values: &[("", "WINDOWED"), ("1", "BORDERLESS FULLSCREEN")], live: false },
     Item { var: "VICTORY_MNK", label: "CUSTOM KEY BINDINGS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_KEYBOARD", label: "KEYBOARD DEVICE", values: &[("", "ON"), ("0", "OFF (GAMEPAD ONLY)")], live: false },
     Item { var: "VICTORY_GAMEPAD_SHIM", label: "GAMEPAD PROVIDER", values: &[("", "GAMEINPUT FIRST"), ("0", "SYSTEM XINPUT ONLY")], live: false },
@@ -287,6 +299,11 @@ const ABOUT_BINDS: [&str; 3] = [
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
+}
+
+/// Hardware threads, for the preset's pipeline workers.
+fn cores() -> Option<usize> {
+    std::thread::available_parallelism().ok().map(|n| n.get())
 }
 
 /// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
@@ -701,12 +718,30 @@ impl Menu {
             let value = get(item.var);
             if !value.is_empty() { return value; }
             match item.var {
-                PRESET => "balanced-rtx".to_owned(),
+                PRESET => "medium".to_owned(),
                 "VICTORY_KBM_NATIVE" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MOUSE_SENS" => "1".to_owned(),
-                _ => value,
+                _ => victory_presets::expected("medium", item.var, cores()).unwrap_or(value),
             }
         }).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mouse_down: false, mouse_click: None, mouse_hover: None, mouse_preset_hover: None }
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mouse_down: false, mouse_click: None, mouse_hover: None, mouse_preset_hover: None };
+        let recorded = std::env::var(PRESET).ok().filter(|v| !v.is_empty());
+        let managed_seen = ITEMS.iter().any(|item| {
+            item.var != PRESET && victory_presets::managed(item.var) && !get(item.var).is_empty()
+        });
+        match recorded.as_deref() {
+            None => menu.apply_preset("medium"),
+            Some(id) if victory_presets::preset(id).is_none() => {
+                if let Some(mapped) = victory_presets::legacy(id) {
+                    menu.apply_preset(mapped);
+                } else {
+                    menu.set_value(PRESET, victory_presets::CUSTOM);
+                }
+            }
+            Some(id) if !managed_seen => menu.apply_preset(id),
+            Some(_) => {}
+        }
+        menu.started = menu.values.clone();
+        menu
     }
 
     fn open() -> bool {
@@ -718,15 +753,16 @@ impl Menu {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
-    /// Row `row` is left out: the picture row of the console not picked.
-    fn hidden(&self, row: usize) -> bool {
-        let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+    /// Writes `value` into `var` without applying a preset or detecting Custom.
+    fn set_value(&mut self, var: &str, value: &str) {
+        if let Some(i) = ITEMS.iter().position(|i| i.var == var) {
+            self.values[i] = value.to_owned();
+        }
     }
 
-    /// The rows shown, settings then actions.
+    /// The rows shown: every setting, then the actions.
     fn rows(&self) -> Vec<usize> {
-        (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+        (0..ITEMS.len() + ACTIONS.len()).collect()
     }
 
     fn display_rows(&self) -> Vec<DisplayRow> {
@@ -807,8 +843,6 @@ impl Menu {
             ABOUT_IMPORT
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
-            ABOUT_S_RES
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
@@ -1058,53 +1092,32 @@ impl Menu {
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
-        self.match_series_s(item.var);
+        if item.var != PRESET {
+            self.detect_custom();
+        }
     }
 
+    /// Applies one of the shared PC profiles. `custom` writes nothing.
     fn apply_preset(&mut self, preset: &str) {
-        let choices: &[(&str, &str)] = match preset {
-            "max-fps" => &[
-                (DLSS, "performance"), (FRAMEGEN, "0"), ("VICTORY_MENU_FG_TYPE", "auto"),
-                (CONSOLE, "series-s"), (S_RES, "540"), ("VICTORY_MENU_FPS", "1000"),
-                ("VICTORY_DLSS_PRESET", ""),
-            ],
-            "quality" => &[
-                (DLSS, "quality"), (FRAMEGEN, "0"), ("VICTORY_MENU_FG_TYPE", "auto"),
-                (CONSOLE, "series-x"), (X_RES, "4k"), ("VICTORY_MENU_FPS", "60"),
-                ("VICTORY_DLSS_PRESET", "m"),
-            ],
-            _ => &[
-                (DLSS, "balanced"), (FRAMEGEN, "2"), ("VICTORY_MENU_FG_TYPE", "auto"),
-                (CONSOLE, "series-x"), (X_RES, "1440"), ("VICTORY_MENU_FPS", "120"),
-                ("VICTORY_DLSS_PRESET", "k"),
-            ],
-        };
-        for &(var, value) in choices {
-            if let Some(i) = ITEMS.iter().position(|item| item.var == var) {
-                self.values[i] = value.to_owned();
-            }
+        for (var, value) in victory_presets::apply(preset, cores()) {
+            self.set_value(var, &value);
         }
-        self.match_series_s(CONSOLE);
     }
 
-    /// On Series S the scene's size and DLSS's mode are one choice: a change of either
-    /// (`changed`) sets the other. DLSS off is the game's 720, and 720 picked leaves it off.
-    fn match_series_s(&mut self, changed: &str) {
-        let (Some(dlss), Some(res)) = (ITEMS.iter().position(|i| i.var == DLSS), ITEMS.iter().position(|i| i.var == S_RES)) else {
-            return;
-        };
-        if self.value(CONSOLE) != "series-s" {
+    /// Moves the menu to `custom` as soon as a preset-managed setting differs
+    /// from the selected profile.
+    fn detect_custom(&mut self) {
+        let current = self.value(PRESET).to_owned();
+        if current == victory_presets::CUSTOM || victory_presets::preset(&current).is_none() {
             return;
         }
-        let off = matches!(self.values[dlss].as_str(), "" | "off");
-        if changed == DLSS {
-            let size = S_MODES.iter().find(|(_, m)| *m == self.values[dlss]).map_or("720", |(s, _)| *s);
-            size.clone_into(&mut self.values[res]);
-        } else if changed == S_RES
-            && !(off && self.values[res] == "720")
-            && let Some((_, mode)) = S_MODES.iter().find(|(s, _)| *s == self.values[res])
-        {
-            (*mode).clone_into(&mut self.values[dlss]);
+        let matches = victory_presets::matches(
+            &current,
+            |var| ITEMS.iter().position(|i| i.var == var).map(|i| self.values[i].clone()),
+            cores(),
+        );
+        if !matches {
+            self.set_value(PRESET, victory_presets::CUSTOM);
         }
     }
 
@@ -1143,7 +1156,7 @@ impl Menu {
             .unwrap_or_default()
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
+            .filter(|(k, _)| k.starts_with("VICTORY_") && !victory_presets::is_legacy(k))
             .collect();
         for (i, item) in ITEMS.iter().enumerate() {
             if self.values[i] == self.started[i] {
@@ -1820,8 +1833,6 @@ mod tests {
                     assert_eq!(about, ABOUT_IMPORT);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
-                } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
-                    assert_eq!(about, ABOUT_S_RES);
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }
@@ -1870,47 +1881,35 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_line_is_the_consoles() {
+    fn presets_apply_linked_settings_and_a_tweak_selects_custom() {
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, mouse_down: false, mouse_click: None, mouse_hover: None, mouse_preset_hover: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
-        let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
-        let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
-        "series-x".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES X RESOLUTION") && !shown(&menu, "SERIES S PICTURE"));
-        // down from the console: the Series X line, never the hidden one
-        menu.at = console;
-        assert_eq!(menu.step(1), x);
-        assert!(!menu.rows().contains(&s));
-        "series-s".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X RESOLUTION"));
-        assert_eq!(menu.step(1), s);
-        assert_eq!(menu.step(-1), console - 1);
-        // the size and DLSS's mode follow each other on Series S
-        "quality".clone_into(&mut menu.values[dlss]);
-        "720".clone_into(&mut menu.values[s]);
-        menu.change(s, 1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("626", "balanced"));
-        menu.change(s, 1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
-        menu.change(dlss, -2);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "quality"));
-        // DLSS off is 720, and 720 leaves it off; another size turns DLSS on at its mode
-        menu.change(dlss, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
-        menu.change(s, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("1080", "dlaa"));
-        "off".clone_into(&mut menu.values[dlss]);
-        "626".clone_into(&mut menu.values[s]);
-        menu.change(s, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
-        menu.change(s, 2);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
-        menu.at = s;
-        assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
-        for line in ABOUT_S_RES {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
+        let (preset, dlss, res, workers) = (at(PRESET), at(DLSS), at("VICTORY_MENU_RES"), at("VICTORY_PIPELINE_WORKERS"));
+        menu.apply_preset("low");
+        assert_eq!((menu.values[preset].as_str(), menu.values[dlss].as_str()), ("low", "balanced"));
+        assert_eq!(menu.values[res].as_str(), "1080to1440");
+        assert_eq!(menu.value("VICTORY_ALLOCATOR_TRIM"), "1");
+        assert_eq!(menu.value("VICTORY_LEVELS_ON_DEMAND"), "1");
+        // A linked setting changed: the preset becomes Custom.
+        menu.change(dlss, 1);
+        assert_eq!(menu.values[preset], victory_presets::CUSTOM);
+        // Picking High again fills the whole linked set.
+        menu.apply_preset("high");
+        assert_eq!(menu.values[preset].as_str(), "high");
+        assert_eq!(menu.values[res].as_str(), "1440");
+        assert_eq!(menu.value("VICTORY_MENU_FRAMEGEN"), "2");
+        assert_eq!(menu.value("VICTORY_TEXTURE_STAGE_MB"), "256");
+        assert_eq!(
+            menu.values[workers].parse::<usize>().ok(),
+            victory_presets::workers_for("high", cores())
+        );
+        // Display lives in its own section, not in Controls or Upscaling.
+        for var in ["VICTORY_MENU_RES", "VICTORY_FULLSCREEN", "VICTORY_TEARING", "VICTORY_MENU_FPS", "VICTORY_DISPLAY_REFRESH"] {
+            assert_eq!(section(&ITEMS[at(var)]), "DISPLAY & WINDOW", "{var}");
         }
+        assert_eq!(section(&ITEMS[at("VICTORY_KEYBOARD")]), "CONTROLS & HUD");
+        assert_eq!(section(&ITEMS[at("VICTORY_TEXTURE_BUDGET_MB")]), "MEMORY & TEXTURES");
     }
 
     #[test]

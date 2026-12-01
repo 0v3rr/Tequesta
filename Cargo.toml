@@ -21,6 +21,7 @@ victory-gpu = { path = "crates/victory-gpu" }
 victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
+victory-presets = { path = "crates/victory-presets" }
 victory-game = { path = "crates/victory-game" }
 
 # External crates

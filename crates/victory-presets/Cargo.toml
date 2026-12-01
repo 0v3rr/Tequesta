@@ -1,0 +1,13 @@
+[package]
+name = "victory-presets"
+description = "The PC performance presets shared by the launcher and the F1 settings menu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
