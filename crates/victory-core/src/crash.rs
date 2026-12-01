@@ -23,6 +23,7 @@ const LOG_TAIL_BYTES: u64 = 256 << 10;
 const HOST_MARKERS: &[&str] = &[
     "\"adapter=",
     "adapter=",
+    "host driver",
     "host shader model",
     "host wave lanes",
     "host D3D12 device ready",

@@ -29,9 +29,13 @@ const CRASH_LOG_LINES: usize = 40;
 /// report read like a guess ("killed from outside"), when in fact the codes name
 /// the failure: an exception of the title's own code, or DXGI handing the device
 /// back. The codes are the ones the reports carry.
+///
+/// `0xC0000005` alone does not say *whose* code faulted: a driver's compiler
+/// can end a run too. `exit_code_name_with` names the module when the report
+/// has one; this is the wording for when it does not.
 pub fn exit_code_name(code: i32) -> &'static str {
     match code as u32 {
-        0xC000_0005 => "an access violation in the title's own code",
+        0xC000_0005 => "an access violation",
         0xC000_001D => "an uncaught C++ exception in the title",
         0xC000_00FD => "a stack overflow in the title",
         0xC000_0409 => "a fail-fast: the title overran its stack or corrupted its heap",
@@ -41,6 +45,107 @@ pub fn exit_code_name(code: i32) -> &'static str {
         0x887A_0006 => "the card stopped answering (DXGI_ERROR_DEVICE_HUNG)",
         0x887A_0007 => "the card was reset (DXGI_ERROR_DEVICE_RESET)",
         _ => "killed from outside, or the card was removed or hung",
+    }
+}
+
+/// GPU driver modules: a crash in one is the driver's, not the title's.
+const DRIVER_MODULES: &[&str] = &[
+    "amdxc64.dll",
+    "amdxc32.dll",
+    "atidxx64.dll",
+    "atidxx32.dll",
+    "nvwgf2umx.dll",
+    "nvwgf2um.dll",
+    "nvldumdx.dll",
+    "nvldum.dll",
+    "igxelpicd64.dll",
+    "igd12umd64.dll",
+    "igd10iumd64.dll",
+    "amdvlk64.dll",
+    "vulkan-1.dll",
+    "opengl32.dll",
+];
+
+/// The Direct3D 12 runtime and DXGI, which the host goes through.
+const D3D_MODULES: &[&str] = &[
+    "d3d12.dll",
+    "d3d12core.dll",
+    "d3d11.dll",
+    "d3d10warp.dll",
+    "dxgi.dll",
+];
+
+/// Windows' own libraries: a crash here is not the title's code either.
+const SYSTEM_MODULES: &[&str] = &[
+    "ntdll.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "ucrtbase.dll",
+    "win32u.dll",
+];
+
+/// The module a report names as the one that faulted, when it does: the
+/// runtime writes `... at amdxc64.dll+0x861b9f ...` and its frames
+/// `#0  amdxc64.dll+0x861b9f`. The first one found wins (the head before
+/// the appended `crashes.log`).
+fn faulting_module(report: &str) -> Option<String> {
+    for line in report.lines() {
+        if let Some(at) = line.find(" at ")
+            && let Some(module) = module_at(&line[at + 4..])
+        {
+            return Some(module);
+        }
+        if let Some(rest) = line.trim_start().strip_prefix("#0")
+            && let Some(module) = module_at(rest.trim_start())
+        {
+            return Some(module);
+        }
+    }
+    None
+}
+
+/// `<module>.dll+0x<address>` at the start of `text`, as the reports print it.
+fn module_at(text: &str) -> Option<String> {
+    let end = text.find("+0x")?;
+    let module = &text[..end];
+    let lower = module.to_ascii_lowercase();
+    let named = lower.ends_with(".dll") || lower.ends_with(".exe") || lower.ends_with(".sys");
+    (named && !module.chars().any(char::is_whitespace)).then(|| module.to_owned())
+}
+
+/// `an access violation in <where> (<module>)`, where `<where>` says whose
+/// code the faulting module is. A crash in `amdxc64.dll` (AMD's shader
+/// compiler), `nvwgf2umx.dll` or `D3D12Core.dll` is not "the title's own
+/// code", and calling it that sends every reader the wrong way.
+fn access_violation_name(module: Option<&str>) -> String {
+    let Some(module) = module else {
+        return "an access violation".to_owned();
+    };
+    let lower = module.to_ascii_lowercase();
+    let owner = if lower.starts_with("victory-image-") {
+        "the title's own code"
+    } else if lower == "tequesta-runtime.exe" || lower == "victory.exe" {
+        "Tequesta's own code"
+    } else if DRIVER_MODULES.contains(&lower.as_str()) {
+        "the GPU driver"
+    } else if D3D_MODULES.contains(&lower.as_str()) {
+        "the Direct3D 12 runtime"
+    } else if SYSTEM_MODULES.contains(&lower.as_str())
+        || lower.starts_with("vcruntime")
+        || lower.starts_with("msvcp")
+    {
+        "a system library"
+    } else {
+        "a module outside the title"
+    };
+    format!("an access violation in {owner} ({module})")
+}
+
+/// [`exit_code_name`] with the faulting module when the report names one.
+fn exit_code_name_with(code: i32, module: Option<&str>) -> String {
+    match code as u32 {
+        0xC000_0005 => access_violation_name(module),
+        _ => exit_code_name(code).to_owned(),
     }
 }
 
@@ -87,22 +192,28 @@ impl CrashDialog {
             },
             None => (String::new(), None),
         };
-        let mut report = if report.is_empty() {
-            format!(
-                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} ({}) and left no crash report: {}.\n",
-                env!("TEQUESTA_VERSION"),
-                exit_code_hex(code),
-                exit_code_name(code)
-            )
-        } else {
-            report
-        };
         let launcher_tail = log_path.map(|log| tail_lines(log, SUMMARY_LOG_LINES)).unwrap_or_default();
         let crashes_path = dir.and_then(|dir| newest_crashes_log(dir, started));
         let crash_tail = crashes_path
             .as_deref()
             .map(|path| tail_lines(path, SUMMARY_LOG_LINES))
             .unwrap_or_default();
+        // A report that names the faulting module (the runtime's message) or,
+        // without one, a log tail that still has the exception: the exit code
+        // is then named with the module instead of blaming the title.
+        let module = faulting_module(&report)
+            .or_else(|| faulting_module(&launcher_tail))
+            .or_else(|| faulting_module(&crash_tail));
+        let mut report = if report.is_empty() {
+            format!(
+                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} ({}) and left no crash report: {}.\n",
+                env!("TEQUESTA_VERSION"),
+                exit_code_hex(code),
+                exit_code_name_with(code, module.as_deref())
+            )
+        } else {
+            report
+        };
         append_tail(&mut report, "launcher_tail", &launcher_tail);
         append_tail(&mut report, "crash_tail", &crash_tail);
         let settings_path = find_settings(settings, dir);
@@ -186,7 +297,7 @@ impl CrashDialog {
             "- Exit code: `{}` ({}) — {}\n",
             self.code,
             exit_code_hex(self.code),
-            exit_code_name(self.code)
+            exit_code_name_with(self.code, faulting_module(&self.report).as_deref())
         ));
 
         out.push_str("\n## System\n");
@@ -669,6 +780,57 @@ mod tests {
         assert!(headline.contains("0xC0000005"), "{headline}");
         assert!(headline.contains("access violation"), "{headline}");
         assert!(!headline.contains("card was removed"), "{headline}");
+        // Without a report or a module, the code alone does not say whose it was.
+        assert!(!headline.contains("title's own code"), "{headline}");
+    }
+
+    #[test]
+    fn the_faulting_module_comes_from_the_message_or_the_first_frame() {
+        assert_eq!(
+            faulting_module("message=VIctory: unhandled exception 0xc0000005 at amdxc64.dll+0x861b9f (read 0x8)\n")
+                .as_deref(),
+            Some("amdxc64.dll")
+        );
+        assert_eq!(
+            faulting_module("kind=crash\nmessage=boom\nbacktrace=\n  #0  nvwgf2umx.dll+0x1234\n").as_deref(),
+            Some("nvwgf2umx.dll")
+        );
+        assert_eq!(faulting_module("kind=panic\nmessage=boom\n"), None);
+    }
+
+    #[test]
+    fn a_crash_in_a_gpu_driver_is_named_as_the_drivers() {
+        let mut d = dialog(
+            "kind=crash\nmessage=VIctory: unhandled exception 0xc0000005 at amdxc64.dll+0x861b9f (read 0x8: nothing mapped there)\n",
+        );
+        d.code = -1_073_741_819;
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("amdxc64.dll"), "{markdown}");
+        assert!(markdown.contains("the GPU driver"), "{markdown}");
+        assert!(!markdown.contains("title's own code"), "{markdown}");
+    }
+
+    #[test]
+    fn a_crash_in_the_titles_image_is_still_the_titles_code() {
+        let mut d = dialog(
+            "kind=crash\nmessage=VIctory: unhandled exception 0xc0000005 at victory-image-b99f876b74d4a77f-p2f9ea84c.dll+0x23cf683 (write 0x0: nothing mapped there)\n",
+        );
+        d.code = -1_073_741_819;
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("the title's own code"), "{markdown}");
+        assert!(markdown.contains("victory-image-"), "{markdown}");
+    }
+
+    #[test]
+    fn a_crash_in_the_d3d12_runtime_names_it() {
+        let mut d = dialog(
+            "kind=crash\nmessage=VIctory: unhandled exception 0xc0000005 at D3D12Core.dll+0xd896c (read 0x8: nothing mapped there)\n",
+        );
+        d.code = -1_073_741_819;
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("the Direct3D 12 runtime"), "{markdown}");
+        assert!(markdown.contains("D3D12Core.dll"), "{markdown}");
+        assert!(!markdown.contains("title's own code"), "{markdown}");
     }
 
     #[test]

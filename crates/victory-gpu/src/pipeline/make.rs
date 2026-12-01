@@ -21,8 +21,9 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -216,7 +217,24 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    left_out_with(shaders, dead_rt, quarantined(), leave_out())
+}
+
+fn left_out_with(
+    shaders: &[Arc<Shader>],
+    dead_rt: DeadRtPolicy,
+    quarantined: &HashSet<String>,
+    leave_out: &[String],
+) -> Option<&'static str> {
+    // A shader the driver's compiler ended an earlier run on: asking it again
+    // is how the whole process dies (see `InFlight`). Its pipelines are left
+    // out for this session unless `VICTORY_TRY_CRASHING_SHADERS=1`.
+    if shaders.iter().any(|s| quarantined.contains(&s.hash)) {
+        return Some(
+            "the GPU driver's compiler ended an earlier run on this shader, left out",
+        );
+    }
+    if !leave_out.is_empty() && shaders.iter().any(|s| leave_out.contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
@@ -251,6 +269,134 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         return Some(reason);
     }
     None
+}
+
+/// The markers of the pipelines being compiled live beside the pipeline
+/// library: `<pipelines>/in-flight/<pipeline key>`.
+fn in_flight_dir() -> Option<PathBuf> {
+    super::library::folder().map(|dir| dir.join("in-flight"))
+}
+
+/// `VICTORY_TRY_CRASHING_SHADERS=1`: ignore what earlier runs left behind and
+/// ask the driver's compiler again (a driver or translator update may have
+/// fixed it).
+fn try_crashing_shaders() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRY_CRASHING_SHADERS").is_some_and(|v| v == "1"))
+}
+
+/// What a marker is compared by: the translation and the driver
+/// ([`super::known::fingerprint`]). A new translation (its DXIL differs) or a
+/// new driver may compile the shader fine, so markers of another fingerprint
+/// are let go.
+fn compiler_fingerprint() -> String {
+    super::known::fingerprint()
+}
+
+/// The shader hashes named by the markers in `dir`; a marker of another
+/// fingerprint, and one that does not read, is removed.
+fn quarantined_in(dir: &Path, fingerprint: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut hashes = BTreeSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let written = text.lines().next().and_then(|line| line.strip_prefix("fingerprint "));
+        if written != Some(fingerprint) {
+            // Another driver or translator: its compiler may have been fixed.
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        for line in text.lines().skip(1) {
+            let hash = line.trim().to_ascii_lowercase();
+            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                hashes.insert(hash);
+            }
+        }
+    }
+    hashes.into_iter().collect()
+}
+
+/// The shaders an earlier run died on inside the driver's compiler, read
+/// once: their pipelines are left out for this session, before any worker
+/// asks that compiler again.
+fn quarantined() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        if try_crashing_shaders() {
+            tracing::info!(
+                "VICTORY_TRY_CRASHING_SHADERS=1: shaders an earlier run died on are tried again"
+            );
+            return HashSet::new();
+        }
+        let Some(dir) = in_flight_dir() else {
+            return HashSet::new();
+        };
+        // The fingerprint reads the driver from the host; without one no
+        // pipeline was compiled, and `known::fingerprint` would make it.
+        if crate::host::host_made().is_none() {
+            return HashSet::new();
+        }
+        let hashes = quarantined_in(&dir, &compiler_fingerprint());
+        if !hashes.is_empty() {
+            tracing::warn!(
+                shaders = hashes.len(),
+                ?hashes,
+                "the GPU driver's compiler ended an earlier run on these shaders; their pipelines are left out this session (VICTORY_TRY_CRASHING_SHADERS=1 tries them)"
+            );
+        }
+        hashes.into_iter().collect()
+    })
+}
+
+/// The marker a compile leaves behind. It is written just before
+/// [`HostPipeline::new`] and removed when that returns, so one that remains
+/// names a pipeline the process did not survive: a null dereference in
+/// `amdxc64.dll` and the like take the whole process down from the worker,
+/// and the next start must not ask the same compiler again.
+///
+/// Nothing is fsynced: the process (not the machine) is what dies, so the
+/// file is already in the system's cache for the next run.
+struct InFlight(Option<PathBuf>);
+
+impl InFlight {
+    fn begin(key: &str, shaders: &[Arc<Shader>]) -> InFlight {
+        let Some(dir) = in_flight_dir() else {
+            return InFlight(None);
+        };
+        if crate::host::host_made().is_none() || std::fs::create_dir_all(&dir).is_err() {
+            return InFlight(None);
+        }
+        let path = dir.join(key);
+        if std::fs::write(&path, marker_text(&compiler_fingerprint(), shaders)).is_err() {
+            return InFlight(None);
+        }
+        InFlight(Some(path))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// What a marker holds: the fingerprint it was written under, then the
+/// hashes of the pipeline's shaders.
+fn marker_text(fingerprint: &str, shaders: &[Arc<Shader>]) -> String {
+    let mut text = format!("fingerprint {fingerprint}\n");
+    for shader in shaders {
+        text.push_str(&shader.hash);
+        text.push('\n');
+    }
+    text
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
@@ -327,6 +473,10 @@ impl Pending {
     }
 
     fn make(&self) {
+        // Written before the driver is asked and removed when it returns; a
+        // process that dies inside its compiler leaves it for the next start
+        // (`InFlight`, [`quarantined`]).
+        let _in_flight = InFlight::begin(&self.key, &self.shaders);
         self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
@@ -830,6 +980,19 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    fn test_shader(hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            #[cfg(windows)]
+            ambient: None,
+            #[cfg(windows)]
+            translated: OnceLock::new(),
+        })
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -842,6 +1005,61 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A run that died inside the driver's compiler leaves the marker of the
+    /// pipeline it was making. The next start leaves that shader out without
+    /// asking the compiler again; a marker of another driver or translator is
+    /// let go, so a fixed compiler is tried.
+    #[test]
+    fn a_marker_left_by_a_driver_crash_quarantines_its_shaders_on_the_next_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-quarantine-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let crashed = "f16876929fa64f9f";
+        let innocent = "0123456789abcdef";
+        let fingerprint = "a1b2c3d4e5f60718";
+        // The run died in `CreateComputePipelineState`: its marker is still there.
+        std::fs::write(
+            dir.join("crashed"),
+            marker_text(fingerprint, &[test_shader(crashed)]),
+        )
+        .unwrap();
+        // Another driver wrote this one: its compiler may be fixed by now.
+        std::fs::write(
+            dir.join("stale"),
+            marker_text("ffffffffffffffff", &[test_shader(innocent)]),
+        )
+        .unwrap();
+
+        let quarantined: HashSet<String> = quarantined_in(&dir, fingerprint).into_iter().collect();
+        assert!(quarantined.contains(crashed), "{quarantined:?}");
+        assert!(!quarantined.contains(innocent), "{quarantined:?}");
+        assert!(!dir.join("stale").exists(), "another driver's marker is let go");
+
+        // The next start leaves the pipeline out without asking the compiler;
+        // another shader, and a pipeline the marker did not name, still run.
+        let policy = DeadRtPolicy {
+            skip_dead: false,
+            skip_gather_copy: false,
+        };
+        assert_eq!(
+            left_out_with(&[test_shader(crashed)], policy, &quarantined, &[]),
+            Some("the GPU driver's compiler ended an earlier run on this shader, left out")
+        );
+        assert_eq!(left_out_with(&[test_shader(innocent)], policy, &quarantined, &[]), None);
+        assert_eq!(
+            left_out_with(&[test_shader("1111111111111111")], policy, &quarantined, &[]),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
