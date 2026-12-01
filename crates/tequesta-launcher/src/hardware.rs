@@ -24,15 +24,27 @@ pub struct Hardware {
 }
 
 impl Hardware {
+    /// Installed physical memory, in GiB.
+    pub fn ram_gib(&self) -> f64 {
+        self.ram_bytes as f64 / GIB
+    }
+
+    /// Dedicated video memory of the chosen adapter, in GiB (None: no
+    /// hardware adapter could be read).
+    pub fn vram_gib(&self) -> Option<f64> {
+        self.vram_bytes.map(|bytes| bytes as f64 / GIB)
+    }
+
     /// The detected configuration in one line, for the Play tab.
     pub fn summary(&self) -> String {
         let gpu = self.gpu.as_deref().unwrap_or("unknown GPU");
-        let vram = self
-            .vram_bytes
-            .map_or_else(|| "VRAM unknown".to_owned(), |bytes| format!("{:.0} GB VRAM", bytes as f64 / GIB));
+        let vram = self.vram_gib().map_or_else(
+            || "VRAM unknown".to_owned(),
+            |gib| format!("{gib:.0} GB VRAM"),
+        );
         format!(
             "{gpu} · {vram} · {:.0} GB RAM · {} threads",
-            self.ram_bytes as f64 / GIB,
+            self.ram_gib(),
             self.cores
         )
     }

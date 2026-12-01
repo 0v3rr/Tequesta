@@ -353,6 +353,7 @@ impl TequestaApp {
                                         code,
                                         self.run_started,
                                         Some(&self.settings_path),
+                                        Some(&self.hardware),
                                     );
                                     self.push_log(format!(
                                         "Crash report: {}",
