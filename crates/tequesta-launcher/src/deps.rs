@@ -4,6 +4,16 @@ use std::sync::mpsc;
 
 use serde_json::Value;
 
+/// The Streamline release this launcher fetches, the same one
+/// `scripts/get-nvidia-sdks.ps1` names. The direct URL avoids the
+/// unauthenticated GitHub API (60 requests an hour, blocked on some networks);
+/// the API is kept below as a fallback only.
+const STREAMLINE_TAG: &str = "v2.14.16";
+const STREAMLINE_ZIP: &str = "streamline-sdk-v2.14.16.zip";
+const STREAMLINE_URL: &str = concat!(
+    "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/",
+    "streamline-sdk-v2.14.16.zip"
+);
 const STREAMLINE_API: &str = "https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest";
 const FIDELITYFX_API: &str =
     "https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/latest";
@@ -18,6 +28,9 @@ pub struct DepsStatus {
     /// device is made: the title's upscaler is then made for DLSS and nothing
     /// fills the picture (a black screen for the whole run).
     pub dlss_missing: Vec<&'static str>,
+    /// Files DLSS Frame Generation needs that `streamline_dir` lacks. DLSS
+    /// upscaling can still run without them; frame generation cannot.
+    pub fg_missing: Vec<&'static str>,
 }
 
 impl DepsStatus {
@@ -25,13 +38,21 @@ impl DepsStatus {
     pub fn dlss_ready(&self) -> bool {
         self.streamline_dir.is_some() && self.dlss_missing.is_empty()
     }
+
+    /// DLSS upscaling is ready and the frame generation files are there too.
+    pub fn fg_ready(&self) -> bool {
+        self.dlss_ready() && self.fg_missing.is_empty()
+    }
 }
 
 /// The files DLSS Super Resolution needs beside `sl.interposer.dll`.
 pub const DLSS_FILES: [&str; 4] = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"];
 
-/// Which of [`DLSS_FILES`] are not in `dir` (names compared without case).
-pub fn missing_dlss_files(dir: &Path) -> Vec<&'static str> {
+/// The files DLSS Frame Generation needs on top of [`DLSS_FILES`].
+pub const FG_FILES: [&str; 4] = ["sl.dlss_g.dll", "nvngx_dlssg.dll", "sl.reflex.dll", "sl.pcl.dll"];
+
+/// Which of `files` are not in `dir` (names compared without case).
+fn missing_files(dir: &Path, files: &[&'static str]) -> Vec<&'static str> {
     let present: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
@@ -40,7 +61,17 @@ pub fn missing_dlss_files(dir: &Path) -> Vec<&'static str> {
                 .collect()
         })
         .unwrap_or_default();
-    DLSS_FILES.into_iter().filter(|f| !present.iter().any(|p| p == f)).collect()
+    files.iter().copied().filter(|f| !present.iter().any(|p| p == f)).collect()
+}
+
+/// Which of [`DLSS_FILES`] are not in `dir`.
+pub fn missing_dlss_files(dir: &Path) -> Vec<&'static str> {
+    missing_files(dir, &DLSS_FILES)
+}
+
+/// Which of [`FG_FILES`] are not in `dir`.
+pub fn missing_fg_files(dir: &Path) -> Vec<&'static str> {
+    missing_files(dir, &FG_FILES)
 }
 
 pub enum DownloadEvent {
@@ -186,10 +217,12 @@ pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
         .find(|d| d.join("amd_fidelityfx_framegeneration_dx12.dll").is_file());
 
     let dlss_missing = streamline_dir.as_deref().map(missing_dlss_files).unwrap_or_default();
+    let fg_missing = streamline_dir.as_deref().map(missing_fg_files).unwrap_or_default();
     DepsStatus {
         streamline_dir,
         fidelityfx_dir,
         dlss_missing,
+        fg_missing,
     }
 }
 
@@ -211,18 +244,29 @@ fn download_streamline_inner(
     exe_dir: &Path,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<String, String> {
-    let _ = tx.send(DownloadEvent::Status(
-        "Querying NVIDIA Streamline latest release...".to_owned(),
-    ));
-    let release = fetch_json(STREAMLINE_API)?;
-    let (url, name, size) = pick_zip_asset(&release, Some("streamline"))
-        .ok_or_else(|| "No Streamline .zip asset found in latest release.".to_owned())?;
+    let _ = tx.send(DownloadEvent::Status(format!(
+        "Downloading NVIDIA Streamline {STREAMLINE_TAG}..."
+    )));
 
     let tmp_zip = std::env::temp_dir().join("tequesta-streamline-dl.zip");
-    download_to_file(&url, &name, size, &tmp_zip, tx)?;
+    let direct = (STREAMLINE_URL.to_owned(), STREAMLINE_ZIP.to_owned(), None);
+    if let Err(first) = download_to_file(&direct.0, &direct.1, direct.2, &tmp_zip, tx) {
+        // The fixed release is the normal path (no unauthenticated API). If it
+        // cannot be fetched, fall back to GitHub's latest release asset.
+        let _ = tx.send(DownloadEvent::Status(format!(
+            "Direct download failed ({first}); asking GitHub for the latest release..."
+        )));
+        let release = fetch_json(STREAMLINE_API)?;
+        let (url, name, size) = pick_zip_asset(&release, Some("streamline"))
+            .ok_or_else(|| "No Streamline .zip asset found in latest release.".to_owned())?;
+        download_to_file(&url, &name, size, &tmp_zip, tx)?;
+    }
 
     let _ = tx.send(DownloadEvent::Status("Extracting Streamline DLLs...".to_owned()));
-    let dest = exe_dir.join("deps").join("streamline");
+    // The persistent %LOCALAPPDATA%\Tequesta\deps\streamline: writable even
+    // when the launcher sits in a read-only folder, checked first by
+    // `detect_deps`, and kept across updates.
+    let dest = persistent_streamline_dir(exe_dir);
     std::fs::create_dir_all(&dest).map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
 
     let count = extract_dlls(&tmp_zip, &dest, |entry_lower| {
@@ -247,7 +291,16 @@ fn download_streamline_inner(
             missing.join(", ")
         ));
     }
-    Ok(format!("NVIDIA Streamline ready ({count} DLLs in deps/streamline)."))
+    let fg_missing = missing_fg_files(&dest);
+    if !fg_missing.is_empty() {
+        return Ok(format!(
+            "NVIDIA Streamline ready for DLSS ({count} DLLs in the persistent deps folder), but DLSS Frame Generation is missing {}.",
+            fg_missing.join(", ")
+        ));
+    }
+    Ok(format!(
+        "NVIDIA Streamline ready ({count} DLLs in the persistent deps folder)."
+    ))
 }
 
 fn download_fidelityfx_inner(
@@ -399,8 +452,9 @@ mod tests {
     fn a_complete_folder_misses_nothing_whatever_the_case() {
         let dir = folder("complete", &["SL.INTERPOSER.DLL", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"]);
         assert!(missing_dlss_files(&dir).is_empty());
-        let status = DepsStatus { streamline_dir: Some(dir.clone()), fidelityfx_dir: None, dlss_missing: Vec::new() };
+        let status = DepsStatus { streamline_dir: Some(dir.clone()), fidelityfx_dir: None, dlss_missing: Vec::new(), fg_missing: missing_fg_files(&dir) };
         assert!(status.dlss_ready());
+        assert!(!status.fg_ready());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -418,6 +472,69 @@ mod tests {
         let (url, name, _) = pick_zip_asset(&release, Some("streamline")).unwrap();
         assert_eq!(name, "streamline-sdk-v2.14.16.zip");
         assert_eq!(url, "https://example.invalid/x64.zip");
+    }
+
+    #[test]
+    fn framegen_needs_its_own_files_on_top_of_dlss() {
+        // DLSS upscaling alone: ready, but frame generation is not.
+        let dir = folder(
+            "dlss-only",
+            &["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"],
+        );
+        assert_eq!(missing_fg_files(&dir), FG_FILES.to_vec());
+        let status = DepsStatus {
+            streamline_dir: Some(dir.clone()),
+            fidelityfx_dir: None,
+            dlss_missing: missing_dlss_files(&dir),
+            fg_missing: missing_fg_files(&dir),
+        };
+        assert!(status.dlss_ready());
+        assert!(!status.fg_ready());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_with_every_file_is_ready_for_dlss_and_framegen() {
+        let dir = folder(
+            "full",
+            &[
+                "sl.interposer.dll",
+                "sl.common.dll",
+                "sl.dlss.dll",
+                "nvngx_dlss.dll",
+                "sl.dlss_g.dll",
+                "nvngx_dlssg.dll",
+                "sl.reflex.dll",
+                "sl.pcl.dll",
+            ],
+        );
+        let status = DepsStatus {
+            streamline_dir: Some(dir.clone()),
+            fidelityfx_dir: None,
+            dlss_missing: missing_dlss_files(&dir),
+            fg_missing: missing_fg_files(&dir),
+        };
+        assert!(status.dlss_ready());
+        assert!(status.fg_ready());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_go_to_the_persistent_localappdata_folder() {
+        // The folder `detect_deps` checks first: writable when the launcher
+        // itself sits in a read-only folder, and kept across updates.
+        let exe_dir = std::env::temp_dir().join(format!("tequesta-deps-exe-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&exe_dir);
+        let dir = persistent_streamline_dir(&exe_dir);
+        assert!(dir.is_dir());
+        if std::env::var_os("LOCALAPPDATA").is_some() {
+            assert!(
+                dir.ends_with(Path::new("Tequesta").join("deps").join("streamline")),
+                "{}",
+                dir.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&exe_dir);
     }
 }
 

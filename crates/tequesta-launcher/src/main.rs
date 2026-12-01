@@ -57,6 +57,8 @@ struct TequestaApp {
     dl_busy: bool,
     dl_progress: Option<(String, u64, Option<u64>)>,
     dl_rx: Option<mpsc::Receiver<DownloadEvent>>,
+    /// The last deps download failure, kept visible near the badge.
+    dl_error: Option<String>,
 
     upd_busy: bool,
     upd_progress: Option<(String, u64, Option<u64>)>,
@@ -137,6 +139,7 @@ impl TequestaApp {
             dl_busy: false,
             dl_progress: None,
             dl_rx: None,
+            dl_error: None,
             upd_busy: false,
             upd_progress: None,
             upd_rx: None,
@@ -360,11 +363,13 @@ impl TequestaApp {
                         self.dl_progress = None;
                         match res {
                             Ok(msg) => {
+                                self.dl_error = None;
                                 self.status_msg = msg.clone();
                                 self.push_log(msg);
                                 self.deps = detect_deps(&self.exe_dir, self.repo_dir.as_deref());
                             }
                             Err(e) => {
+                                self.dl_error = Some(e.clone());
                                 self.status_msg = format!("Download error: {e}");
                                 self.push_log(format!("ERROR: {e}"));
                             }
@@ -687,29 +692,53 @@ impl eframe::App for TequestaApp {
                             }
                             ui.add_space(12.0);
                             ui.label("DLSS / Streamline:");
-                            if self.deps.dlss_ready() {
+                            if self.deps.fg_ready() {
                                 vice_badge(ui, "READY", TEAL);
+                            } else if self.deps.dlss_ready() {
+                                // DLSS upscaling runs; frame generation lacks its files.
+                                vice_badge(ui, "FG INCOMPLETE", AMBER);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "DLSS ready; missing {}",
+                                        self.deps.fg_missing.join(", ")
+                                    ))
+                                    .color(AMBER)
+                                    .size(11.0),
+                                )
+                                .on_hover_text(
+                                    "DLSS upscaling runs, but DLSS Frame Generation stays off until these files are added. Download DLSS fetches them.",
+                                );
+                            } else if self.deps.streamline_dir.is_some() {
+                                // Streamline is there but DLSS cannot start: say which file.
+                                vice_badge(ui, "INCOMPLETE", AMBER);
+                                ui.label(
+                                    egui::RichText::new(format!("missing {}", self.deps.dlss_missing.join(", ")))
+                                        .color(AMBER)
+                                        .size(11.0),
+                                )
+                                .on_hover_text(
+                                    "DLSS stays off until these files are added: without them Streamline loads but DLSS has no context, and the game showed a black screen.",
+                                );
                             } else {
-                                if self.deps.streamline_dir.is_some() {
-                                    // Streamline is there but DLSS cannot start: say which file.
-                                    vice_badge(ui, "INCOMPLETE", AMBER);
-                                    ui.label(
-                                        egui::RichText::new(format!("missing {}", self.deps.dlss_missing.join(", ")))
-                                            .color(AMBER)
-                                            .size(11.0),
-                                    )
-                                    .on_hover_text(
-                                        "DLSS stays off until these files are added: without them Streamline loads but DLSS has no context, and the game showed a black screen.",
-                                    );
-                                } else {
-                                    vice_badge(ui, "NOT INSTALLED", AMBER);
-                                }
-                                if ui.add_enabled(!self.dl_busy, egui::Button::new("Download DLSS")).clicked() {
-                                    let (tx, rx) = mpsc::channel();
-                                    self.dl_busy = true;
-                                    self.dl_rx = Some(rx);
-                                    spawn_download_streamline(self.exe_dir.clone(), tx);
-                                }
+                                vice_badge(ui, "NOT INSTALLED", AMBER);
+                            }
+                            if !self.deps.fg_ready()
+                                && ui.add_enabled(!self.dl_busy, egui::Button::new("Download DLSS")).clicked()
+                            {
+                                self.dl_error = None;
+                                let (tx, rx) = mpsc::channel();
+                                self.dl_busy = true;
+                                self.dl_rx = Some(rx);
+                                spawn_download_streamline(self.exe_dir.clone(), tx);
+                            }
+                            // A failed download must stay in sight: the badge alone
+                            // would go back to NOT INSTALLED and hide the reason.
+                            if let Some(err) = &self.dl_error {
+                                ui.label(
+                                    egui::RichText::new(format!("Download failed: {err}"))
+                                        .color(RED)
+                                        .size(11.0),
+                                );
                             }
                             ui.add_space(12.0);
                             ui.label("AMD FSR 3:");
@@ -718,6 +747,7 @@ impl eframe::App for TequestaApp {
                             } else {
                                 vice_badge(ui, "OPTIONAL", MUTED);
                                 if ui.add_enabled(!self.dl_busy, egui::Button::new("Download FSR 3")).clicked() {
+                                    self.dl_error = None;
                                     let (tx, rx) = mpsc::channel();
                                     self.dl_busy = true;
                                     self.dl_rx = Some(rx);
