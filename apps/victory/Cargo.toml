@@ -25,6 +25,13 @@ walkdir.workspace = true
 # Embeds `assets/tequesta.ico` in the Windows resources of tequesta-runtime.exe.
 winres = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+# The runtime's allocator. Built plain: `override` is not needed (Rust's
+# `#[global_allocator]` is the hook), and neither `secure` nor
+# `local_dynamic_tls`; no architecture flags are forced, so CPUs without
+# AVX2 (which v0.1.8 supports) keep working.
+mimalloc = { version = "0.1.52", default-features = false }
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
