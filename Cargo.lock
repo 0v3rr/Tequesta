@@ -3029,6 +3029,7 @@ dependencies = [
  "victory-pe",
  "victory-shader",
  "walkdir",
+ "winres",
 ]
 
 [[package]]
