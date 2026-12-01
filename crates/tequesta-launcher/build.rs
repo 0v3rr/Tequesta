@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn find_rc() -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
@@ -30,12 +30,16 @@ fn find_rc() -> Option<PathBuf> {
     None
 }
 
+const ICON: &str = "../../assets/tequesta.ico";
+
 fn main() {
     emit_tequesta_version();
-    println!("cargo:rerun-if-changed=../../assets/tequesta.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    stage_icon();
+    println!("cargo:rerun-if-changed={ICON}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && Path::new(ICON).is_file()
+    {
         let mut res = winres::WindowsResource::new();
-        res.set_icon("../../assets/tequesta.ico");
+        res.set_icon(ICON);
         if let Some(bin_dir) = find_rc() {
             res.set_toolkit_path(&bin_dir.to_string_lossy());
         }
@@ -45,6 +49,17 @@ fn main() {
     }
 }
 
+/// Copies the icon into `OUT_DIR` so `main.rs` can embed it with
+/// `include_bytes!` and give the eframe window the same artwork as the
+/// executable's Win32 resource. The branding assets are not part of the
+/// source tree (`.gitignore`), so an absent icon yields an empty file and
+/// the launcher simply runs without a custom window icon.
+fn stage_icon() {
+    let out =
+        PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo")).join("tequesta.ico");
+    let bytes = std::fs::read(ICON).unwrap_or_default();
+    std::fs::write(&out, bytes).expect("write staged icon");
+}
 
 fn emit_tequesta_version() {
     println!("cargo:rerun-if-env-changed=TEQUESTA_BUILD_VERSION");

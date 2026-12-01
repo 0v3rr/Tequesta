@@ -1207,7 +1207,51 @@ impl TequestaApp {
     }
 }
 
+/// The icon staged by `build.rs` from `assets/tequesta.ico` (empty when the
+/// branding assets are absent, in which case the window keeps the default).
+const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tequesta.ico"));
+
+/// Returns the largest PNG-compressed image of an `.ico` container. The
+/// launcher's icon is PNG-based; the BMP variant is left to the fallback.
+fn png_from_ico(ico: &[u8]) -> Option<&[u8]> {
+    if ico.len() < 6 || ico[0..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let entry = 6 + i * 16;
+        if entry + 16 > ico.len() {
+            break;
+        }
+        let width = if ico[entry] == 0 {
+            256
+        } else {
+            u32::from(ico[entry])
+        };
+        let size = u32::from_le_bytes(ico[entry + 8..entry + 12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(ico[entry + 12..entry + 16].try_into().ok()?) as usize;
+        let Some(data) = ico.get(offset..offset.checked_add(size)?) else {
+            continue;
+        };
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") && best.is_none_or(|(w, _)| width > w) {
+            best = Some((width, data));
+        }
+    }
+    best.map(|(_, png)| png)
+}
+
 fn load_viewport_icon() -> Option<egui::IconData> {
+    // Same artwork as the executable's Win32 resource, embedded at build time
+    // so the taskbar and alt-tab entry match even when the assets folder is
+    // not next to the installed launcher.
+    if let Some(png) = png_from_ico(APP_ICON) {
+        if let Ok(icon) = eframe::icon_data::from_png_bytes(png) {
+            return Some(icon);
+        }
+    }
+
+    // Older packages shipped a raw RGBA sidecar; keep reading it if present.
     let candidates = [
         PathBuf::from("assets/tequesta_256.rgba"),
         std::env::current_exe()
