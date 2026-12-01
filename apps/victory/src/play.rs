@@ -265,8 +265,24 @@ fn nvidia_home() -> Result<PathBuf> {
     Ok(home()?.join("nvidia-sdk"))
 }
 
+/// Streamline and the DLSS model it loads. Without `nvngx_dlss.dll`
+/// Streamline still loads and calls DLSS supported (it asks the card), but NGX
+/// has no DLSS context once the device is made, and the title's upscaler,
+/// made for DLSS, then draws nothing: a black screen. Such a folder counts as
+/// no NVIDIA files, so the start offers `get-dlss` and keeps the title's own
+/// upscaling.
 fn has_streamline(dir: &Path) -> bool {
-    dir.join("sl.interposer.dll").is_file()
+    let complete = dir.join("sl.interposer.dll").is_file() && dir.join("nvngx_dlss.dll").is_file();
+    if !complete && dir.join("sl.interposer.dll").is_file() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!(
+                "DLSS: {} has Streamline but no nvngx_dlss.dll; DLSS would start with no context and show a black screen, so the title's own upscaling runs (`victory get-dlss` fetches the file)",
+                dir.display()
+            );
+        });
+    }
+    complete
 }
 
 /// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,

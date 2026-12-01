@@ -12,6 +12,35 @@ const FIDELITYFX_API: &str =
 pub struct DepsStatus {
     pub streamline_dir: Option<PathBuf>,
     pub fidelityfx_dir: Option<PathBuf>,
+    /// Files DLSS Super Resolution needs that `streamline_dir` lacks. With
+    /// any missing, Streamline still loads and says DLSS is supported (it
+    /// asks the card, not the folder), but NGX has no DLSS context once the
+    /// device is made: the title's upscaler is then made for DLSS and nothing
+    /// fills the picture (a black screen for the whole run).
+    pub dlss_missing: Vec<&'static str>,
+}
+
+impl DepsStatus {
+    /// Streamline was found and has every file DLSS upscaling needs.
+    pub fn dlss_ready(&self) -> bool {
+        self.streamline_dir.is_some() && self.dlss_missing.is_empty()
+    }
+}
+
+/// The files DLSS Super Resolution needs beside `sl.interposer.dll`.
+pub const DLSS_FILES: [&str; 4] = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"];
+
+/// Which of [`DLSS_FILES`] are not in `dir` (names compared without case).
+pub fn missing_dlss_files(dir: &Path) -> Vec<&'static str> {
+    let present: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    DLSS_FILES.into_iter().filter(|f| !present.iter().any(|p| p == f)).collect()
 }
 
 pub enum DownloadEvent {
@@ -88,12 +117,26 @@ pub fn persistent_streamline_dir(exe_dir: &Path) -> PathBuf {
     p
 }
 
+/// Where `victory get-dlss` puts NVIDIA's files: `%LOCALAPPDATA%\victory`
+/// (or `VICTORY_HOME`). The launcher keeps its own copy under `Tequesta`, so
+/// this folder is looked at too: a fetch made by the CLI is found as is.
+fn victory_nvidia_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("victory")))?;
+    Some(base.join("nvidia-sdk").join("Streamline").join("bin").join("x64"))
+}
+
 pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
     let mut sl_candidates = Vec::new();
     if let Some(env_dir) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
         sl_candidates.push(PathBuf::from(env_dir));
     }
     sl_candidates.push(persistent_streamline_dir(exe_dir));
+    if let Some(victory) = victory_nvidia_dir() {
+        sl_candidates.push(victory);
+    }
     sl_candidates.push(exe_dir.join("deps").join("streamline"));
     sl_candidates.push(exe_dir.join("deps"));
     if let Some(repo) = repo_dir {
@@ -129,17 +172,24 @@ pub fn detect_deps(exe_dir: &Path, repo_dir: Option<&Path>) -> DepsStatus {
         }
     }
     }
+    // A folder with every DLSS file wins over an earlier one that only has
+    // some (Download DLSS writes beside the launcher, while an incomplete
+    // %LOCALAPPDATA% copy is looked at first).
     let streamline_dir = sl_candidates
-        .into_iter()
-        .find(|cand| contains_streamline_or_dlss(cand))
+        .iter()
+        .find(|cand| contains_streamline_or_dlss(cand) && missing_dlss_files(cand).is_empty())
+        .or_else(|| sl_candidates.iter().find(|cand| contains_streamline_or_dlss(cand)))
+        .cloned()
         .or_else(|| find_streamline_dir(&extra_roots, 3));
     let fidelityfx_dir = fx_candidates
         .into_iter()
         .find(|d| d.join("amd_fidelityfx_framegeneration_dx12.dll").is_file());
 
+    let dlss_missing = streamline_dir.as_deref().map(missing_dlss_files).unwrap_or_default();
     DepsStatus {
         streamline_dir,
         fidelityfx_dir,
+        dlss_missing,
     }
 }
 
@@ -187,9 +237,14 @@ fn download_streamline_inner(
     })?;
     let _ = std::fs::remove_file(&tmp_zip);
 
-    if !dest.join("sl.interposer.dll").is_file() {
+    // Every file DLSS needs, not only the interposer: without nvngx_dlss.dll
+    // Streamline loads and says DLSS is supported, but NGX has no DLSS
+    // context and the title's upscaler then shows a black screen.
+    let missing = missing_dlss_files(&dest);
+    if !missing.is_empty() {
         return Err(format!(
-            "Extracted {count} DLL(s), but sl.interposer.dll was not found in archive."
+            "Extracted {count} DLL(s), but {} not found in archive.",
+            missing.join(", ")
         ));
     }
     Ok(format!("NVIDIA Streamline ready ({count} DLLs in deps/streamline)."))
@@ -246,13 +301,19 @@ fn fetch_json(url: &str) -> Result<Value, String> {
         .map_err(|e| format!("Failed to parse JSON: {e}"))
 }
 
+/// The Streamline release also ships an aarch64 and an arm64ec build; this
+/// launcher runs x64 only, and those archives have no `bin/x64/` to extract.
+fn is_arm_asset(lower: &str) -> bool {
+    lower.contains("aarch64") || lower.contains("arm64ec") || lower.contains("arm64")
+}
+
 fn pick_zip_asset(release: &Value, prefer_substr: Option<&str>) -> Option<(String, String, Option<u64>)> {
     let assets = release.get("assets")?.as_array()?;
     let mut fallback: Option<(String, String, Option<u64>)> = None;
     for asset in assets {
         let name = asset.get("name")?.as_str()?;
         let lower = name.to_ascii_lowercase();
-        if !lower.ends_with(".zip") {
+        if !lower.ends_with(".zip") || is_arm_asset(&lower) {
             continue;
         }
         let url = asset.get("browser_download_url")?.as_str()?.to_owned();
@@ -310,6 +371,54 @@ pub fn download_to_file(
     }
     file.flush().map_err(|e| format!("Flush error: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tequesta-deps-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_streamline_folder_without_the_dlss_model_is_incomplete() {
+        // The set that showed a black screen: Streamline and frame generation, no nvngx_dlss.dll.
+        let dir = folder("no-model", &["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll"]);
+        assert_eq!(missing_dlss_files(&dir), vec!["nvngx_dlss.dll"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_complete_folder_misses_nothing_whatever_the_case() {
+        let dir = folder("complete", &["SL.INTERPOSER.DLL", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"]);
+        assert!(missing_dlss_files(&dir).is_empty());
+        let status = DepsStatus { streamline_dir: Some(dir.clone()), fidelityfx_dir: None, dlss_missing: Vec::new() };
+        assert!(status.dlss_ready());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_arm_builds_are_never_chosen() {
+        // GitHub lists aarch64, then arm64ec, then the x64 archive that has bin/x64.
+        let release: serde_json::Value = serde_json::from_str(
+            r#"{"assets":[
+                {"name":"streamline-sdk-v2.14.16-aarch64.zip","browser_download_url":"https://example.invalid/aarch64.zip","size":1},
+                {"name":"streamline-sdk-v2.14.16-arm64ec.zip","browser_download_url":"https://example.invalid/arm64ec.zip","size":2},
+                {"name":"streamline-sdk-v2.14.16.zip","browser_download_url":"https://example.invalid/x64.zip","size":3}
+            ]}"#,
+        )
+        .unwrap();
+        let (url, name, _) = pick_zip_asset(&release, Some("streamline")).unwrap();
+        assert_eq!(name, "streamline-sdk-v2.14.16.zip");
+        assert_eq!(url, "https://example.invalid/x64.zip");
+    }
 }
 
 fn extract_dlls(

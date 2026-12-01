@@ -268,7 +268,13 @@ pub fn build_launch_env(
         }
     }
 
+    // DLSS only with every file it needs: a Streamline folder without
+    // nvngx_dlss.dll loads, says DLSS is supported, and then has no DLSS
+    // context, so the title's upscaler (made for DLSS) draws nothing: a black
+    // screen. Without DLSS the title keeps its own upscaling and shows a picture
+    // (the launcher's badge and log say which file is missing).
     if dlss != "off"
+        && deps.dlss_ready()
         && let Some(sl_dir) = &deps.streamline_dir
     {
         env.insert("VICTORY_DLSS".to_owned(), "1".to_owned());
