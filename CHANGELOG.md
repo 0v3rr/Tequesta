@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.8-beta.1
+
+The first beta of the 0.1.8 line. Sensitive runtime changes still ship as a
+pre-release first: only positive reports turn this into a full release.
+
+### Added
+
+- **A capture folder for a long run's findings** (`VICTORY_CAPTURE_DIR`): the shaders that do not translate (as the title gave them, and their DXIL when it parses), `shaders.jsonl`, `errors.csv` (the GPU's and the HLE's errors by kind, most frequent first) and `timings.jsonl` (where a frame's time goes, per 30 s window). Nothing is written when the variable is unset.
+- **A Stable / Pre-release channel in the launcher** (`Updates & Build`). The stable channel keeps reading GitHub's `/releases/latest`; the pre-release one lists the published releases and takes the newest with an installable zip, drafts excluded. Switching channel is its own relation (the same four numbers under another tag), so returning to stable is offered too.
+- **A crash report for the title's own crashes.** An exception of the title that nobody handles (an access violation, a breakpoint a title asserts with) used to leave only `crashes.log`, so the launcher said *"left no crash report"* for every open report. It now writes the same `crash-<stamp>.txt` a panic does: the faulting instruction, the registers, the frames, the GPU lines, the settings and the log's tail.
+- **Exit codes are named** in the launcher's fallback and in the copied Markdown summary: `0xC0000005` is an access violation in the title, `0x887A0005` a removed card, `0x887A0006` a hung one, `0x8007000E` the host out of memory, `0x80000003` a failed assertion.
+
+### Fixed
+
+- **DLSS started without `nvngx_dlss.dll` and showed a black screen.** A Streamline folder with `sl.interposer.dll` and no `nvngx_dlss.dll` loads, says DLSS is supported (it asks the card), and then has no DLSS context once the device is made: the title's upscaler was planned for DLSS and draws nothing. DLSS now stays off unless every file it needs is there (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`); the launcher shows `INCOMPLETE` and names what is missing. `Download DLSS` no longer picks the aarch64/arm64ec archives and checks every file, not just the interposer.
+- **Crash reports that found no log.** The launcher now starts the runtime with its own `VICTORY_LOG_FILE` (`tequesta-<stamp>-runtime.log`, beside its capture), reads a pipe that is not UTF-8 without dropping the lines after the bad byte, ignores a `crash-*.txt` older than the run, and appends the title's `crashes.log` and `victory-settings.txt` to the report. `crashes.log` is kept below 512 KiB (the oldest half is dropped).
+
 ## 0.1.7
 
 ### Fixed
