@@ -181,6 +181,39 @@ fn oom_description(size: Option<&str>) -> String {
     )
 }
 
+/// The explicit failure the runtime prints before ending the process itself
+/// (`victory_gpu`: `Error: this PC's Direct3D 12 cannot run the translated
+/// shaders...`, then `std::process::exit(3)`): the last `Error:` line, which
+/// is the one the run died on. A report is not written on that path, so
+/// without this the dialog would only say "killed from outside".
+fn fatal_error(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let message = line.trim().strip_prefix("Error:")?.trim();
+        (!message.is_empty()).then(|| message.split_whitespace().collect::<Vec<_>>().join(" "))
+    })
+}
+
+/// The advice the Shader Model 6.6 / Direct3D 12 error calls for: Windows 10's
+/// own runtime lacks it, and a driver older than the shaders does too.
+const AGILITY_ADVICE: &str = "Install or update the DirectX 12 Agility SDK (Download Agility SDK in the launcher's Runtime & Dependencies section), and update the graphics driver.";
+
+fn is_shader_model_66(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("shader model 6.6") || lower.contains("translated shaders"))
+        && (lower.contains("direct3d 12") || lower.contains("d3d12"))
+}
+
+/// [`fatal_error`] with the Agility SDK / driver advice when the runtime named
+/// the Shader Model 6.6 failure.
+fn fatal_error_description(text: &str) -> Option<String> {
+    let message = fatal_error(text)?;
+    if is_shader_model_66(&message) {
+        Some(format!("{message} {AGILITY_ADVICE}"))
+    } else {
+        Some(message)
+    }
+}
+
 /// The exit code as the reports write it (`0xC0000005`).
 fn exit_code_hex(code: i32) -> String {
     format!("0x{:08X}", code as u32)
@@ -200,6 +233,9 @@ pub struct CrashDialog {
     /// The crash as an out-of-memory abort, when the logs show Rust's
     /// allocator failing rather than a corrupted heap.
     pub oom: Option<String>,
+    /// The runtime's own `Error:` line when the run ended through
+    /// `process::exit` (exit code 3) and left no report.
+    pub fatal: Option<String>,
     /// The machine the launcher detected, for `report.md` when the runtime's
     /// report does not carry the GPU.
     pub hardware: Option<Hardware>,
@@ -249,13 +285,30 @@ impl CrashDialog {
             .into_iter()
             .find_map(|text| oom_allocation(text))
             .map(|size| oom_description(Some(&size)));
+        // A run that ends through `process::exit(3)` writes no report: the
+        // runtime's own `Error:` line, at the end of the logs, is the failure.
+        let fatal = report
+            .is_empty()
+            .then(|| {
+                [&launcher_tail, &crash_tail]
+                    .into_iter()
+                    .find_map(|text| fatal_error_description(text))
+            })
+            .flatten();
         let mut report = if report.is_empty() {
-            format!(
-                "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} ({}) and left no crash report: {}.\n",
-                env!("TEQUESTA_VERSION"),
-                exit_code_hex(code),
-                exit_code_name_with(code, module.as_deref(), oom.as_deref())
-            )
+            match &fatal {
+                Some(message) => format!(
+                    "kind=killed\ntequesta={}\nexit_code={}\nmessage={message}\n",
+                    env!("TEQUESTA_VERSION"),
+                    exit_code_hex(code)
+                ),
+                None => format!(
+                    "kind=killed\ntequesta={}\nmessage=The run ended with exit code {code} ({}) and left no crash report: {}.\n",
+                    env!("TEQUESTA_VERSION"),
+                    exit_code_hex(code),
+                    exit_code_name_with(code, module.as_deref(), oom.as_deref())
+                ),
+            }
         } else {
             report
         };
@@ -270,6 +323,7 @@ impl CrashDialog {
             settings_path,
             crashes_path,
             oom,
+            fatal,
             hardware: hardware.cloned(),
             status: String::new(),
         }
@@ -352,15 +406,20 @@ impl CrashDialog {
         if !get("thread").is_empty() {
             out.push_str(&format!("- Thread: `{}`\n", get("thread")));
         }
-        out.push_str(&format!(
-            "- Exit code: `{}` ({}) — {}\n",
-            self.code,
-            exit_code_hex(self.code),
-            exit_code_name_with(
+        // The runtime's own error outranks the generic "killed from outside"
+        // wording for the exit code as well as for the message.
+        let exit_what = match &self.fatal {
+            Some(message) => message.clone(),
+            None => exit_code_name_with(
                 self.code,
                 faulting_module(&self.report).as_deref(),
-                self.oom.as_deref()
-            )
+                self.oom.as_deref(),
+            ),
+        };
+        out.push_str(&format!(
+            "- Exit code: `{}` ({}) — {exit_what}\n",
+            self.code,
+            exit_code_hex(self.code)
         ));
 
         out.push_str("\n## System\n");
@@ -851,6 +910,7 @@ mod tests {
             settings_path: None,
             crashes_path: None,
             oom: None,
+            fatal: None,
             hardware: None,
             status: String::new(),
         }
@@ -960,6 +1020,47 @@ mod tests {
         assert!(markdown.contains("graphics preset"), "{markdown}");
         assert!(markdown.contains("page file"), "{markdown}");
         assert!(!markdown.contains("a fail-fast"), "{markdown}");
+    }
+
+    #[test]
+    fn an_explicit_error_line_with_exit_code_3_becomes_the_message() {
+        // Issue #17: victory_gpu prints `Error: ...` and calls process::exit(3),
+        // so no crash report exists and the old dialog only said "killed".
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tequesta-123.log");
+        std::fs::write(
+            &log,
+            "runtime started\n\
+             D3D12 device made\n\
+             Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here 0x6500; such a root signature was refused). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does; a current graphics driver is needed too.\n",
+        )
+        .unwrap();
+        let since = SystemTime::now() - std::time::Duration::from_secs(60);
+        let d = CrashDialog::find(Some(&log), 3, Some(since), None, None);
+
+        let headline = d.headline();
+        assert!(
+            headline.starts_with("killed: this PC's Direct3D 12 cannot run the translated shaders"),
+            "{headline}"
+        );
+        assert!(!headline.contains("killed from outside"), "{headline}");
+
+        let markdown = d.summary_markdown();
+        assert!(markdown.contains("cannot run the translated shaders"), "{markdown}");
+        assert!(markdown.contains("Agility SDK"), "{markdown}");
+        assert!(markdown.contains("graphics driver"), "{markdown}");
+        assert!(!markdown.contains("killed from outside"), "{markdown}");
+    }
+
+    #[test]
+    fn an_explicit_error_line_keeps_its_own_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tequesta-124.log");
+        std::fs::write(&log, "working\nError: could not open the game's data files.\n").unwrap();
+        let since = SystemTime::now() - std::time::Duration::from_secs(60);
+        let d = CrashDialog::find(Some(&log), 3, Some(since), None, None);
+        assert_eq!(d.headline(), "killed: could not open the game's data files.");
+        assert!(!d.summary_markdown().contains("Agility SDK"));
     }
 
     #[test]
