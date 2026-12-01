@@ -17,7 +17,7 @@
 //!   the latency markers Frame Generation needs (Reflex on). Needs the line
 //!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
-//!   and NGX's DLLs (default [`DEFAULT_DIR`]).
+//!   and NGX's DLLs (default: `%LOCALAPPDATA%\Tequesta\deps\streamline`).
 //!
 //! Anything missing (the folder, a signature, a feature on this GPU, the
 //! device hand-over) leaves the title's own upscaling and our plain present
@@ -46,8 +46,19 @@ use windows::core::Interface;
 
 use crate::object::Object;
 
-/// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
-pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
+/// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`:
+/// the launcher's persistent deps folder under `%LOCALAPPDATA%`.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| {
+            PathBuf::from(base)
+                .join("Tequesta")
+                .join("deps")
+                .join("streamline")
+        })
+        .unwrap_or_else(|| PathBuf::from("deps").join("streamline"))
+}
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
@@ -116,7 +127,7 @@ impl Asked {
             framegen,
             mode,
             preset,
-            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(default_dir, PathBuf::from),
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),

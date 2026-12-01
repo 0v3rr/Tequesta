@@ -290,13 +290,18 @@ fn has_streamline(dir: &Path) -> bool {
 }
 
 /// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,
-/// where `get-dlss` puts them, or beside this program (a repository's
-/// `nvidia-sdk`, or the files themselves).
+/// where `get-dlss` puts them, the launcher's persistent folder, or beside
+/// this program (a repository's `nvidia-sdk`, or the files themselves).
 fn streamline_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64"));
+    // The launcher's persistent folder: a start outside the launcher (a double
+    // click on tequesta-runtime.exe) must find the files Download DLSS fetched.
+    let launcher = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("Tequesta").join("deps").join("streamline"));
     let beside = [here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
+    named.into_iter().chain(ours).chain(launcher).chain(beside).find(|d| has_streamline(d))
 }
 
 /// Where `victory get-fsr` puts AMD's files.

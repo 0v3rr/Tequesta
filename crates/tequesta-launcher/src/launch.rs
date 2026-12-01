@@ -287,7 +287,10 @@ pub fn build_launch_env(
             "VICTORY_STREAMLINE_DIR".to_owned(),
             sl_dir.to_string_lossy().into_owned(),
         );
-        if fg_enabled {
+        // Frame Generation on top of DLSS only when its own files are there too:
+        // `VICTORY_FRAMEGEN` without them makes the runtime ask Streamline for a
+        // feature that cannot start.
+        if fg_enabled && deps.fg_ready() {
             env.insert("VICTORY_FRAMEGEN".to_owned(), "1".to_owned());
             env.insert("VICTORY_FRAMEGEN_X".to_owned(), fg_x.to_string());
             env.insert(
