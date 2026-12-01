@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use crate::config::{
     CONSOLE_VAR, DLSS_VAR, FG_TYPE_VAR, FPS_VAR, FRAMEGEN_VAR, PRESET_VAR, S_RES_VAR,
@@ -78,7 +79,10 @@ fn kill_pid(pid: u32) {
 }
 
 pub enum GameEvent {
-    Started { log_path: PathBuf },
+    Started {
+        log_path: PathBuf,
+        started: SystemTime,
+    },
     PreloadProgress { phase: PreloadPhase, cur: usize, total: usize },
     PreloadPipelinesSkipped,
     LogLine(String),
@@ -388,18 +392,28 @@ pub fn spawn_runtime(
     game_exe: PathBuf,
     work_dir: PathBuf,
     console: String,
-    env_vars: BTreeMap<String, String>,
+    mut env_vars: BTreeMap<String, String>,
     preload: bool,
     control: LaunchControl,
     tx: Option<mpsc::Sender<GameEvent>>,
 ) -> std::thread::JoinHandle<i32> {
     std::thread::spawn(move || {
+        let started = SystemTime::now();
         kill_ghost_runtimes();
 
         let log_path = make_log_path();
+        let runtime_log_path = runtime_log_path(&log_path);
+        // The runtime writes its own tracing file here. It is separate from the
+        // launcher's capture so each line is in exactly one file, and the crash
+        // report (`victory_core::crash`) can read it through VICTORY_LOG_FILE.
+        env_vars.insert(
+            "VICTORY_LOG_FILE".to_owned(),
+            runtime_log_path.to_string_lossy().into_owned(),
+        );
         if let Some(tx) = &tx {
             let _ = tx.send(GameEvent::Started {
                 log_path: log_path.clone(),
+                started,
             });
         }
 
@@ -407,8 +421,9 @@ pub fn spawn_runtime(
         if let Some(f) = log_file.as_mut() {
             let _ = writeln!(
                 f,
-                "# console={console} preload={preload} runtime={}",
-                runtime_exe.display()
+                "# console={console} preload={preload} runtime={} runtime_log={}",
+                runtime_exe.display(),
+                runtime_log_path.display()
             );
         }
 
@@ -507,6 +522,28 @@ fn parse_pipelines_progress(line: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Reads a pipe line by line without ever rejecting a whole stream because
+/// one line is not UTF-8. `BufRead::lines` stops at the first invalid byte;
+/// `read_until` plus a lossy conversion keeps every later line.
+fn read_pipe<R: BufRead>(mut reader: R, tx: mpsc::Sender<String>) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                    buf.pop();
+                }
+                if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn strip_ansi_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -573,19 +610,11 @@ fn run_step(
     let (line_tx, line_rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         let tx_out = line_tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = tx_out.send(line);
-            }
-        });
+        std::thread::spawn(move || read_pipe(BufReader::new(stdout), tx_out));
     }
     if let Some(stderr) = child.stderr.take() {
         let tx_err = line_tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let _ = tx_err.send(line);
-            }
-        });
+        std::thread::spawn(move || read_pipe(BufReader::new(stderr), tx_err));
     }
     drop(line_tx);
 
@@ -688,5 +717,42 @@ fn make_log_path() -> PathBuf {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     logs.join(format!("tequesta-{secs}.log"))
+}
+
+/// The runtime's own tracing file, beside the launcher's capture: the crash
+/// report reads this one, while the launcher keeps showing the other.
+fn runtime_log_path(launcher_log: &Path) -> PathBuf {
+    let stem = launcher_log
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tequesta".to_owned());
+    launcher_log.with_file_name(format!("{stem}-runtime.log"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn pipe_reader_keeps_lines_after_invalid_utf8() {
+        let input = b"first\nbad \xff byte\r\nlast".to_vec();
+        let (tx, rx) = mpsc::channel();
+        read_pipe(Cursor::new(input), tx);
+        let lines: Vec<String> = rx.try_iter().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first");
+        assert!(lines[1].contains('\u{fffd}'), "{:?}", lines[1]);
+        assert_eq!(lines[2], "last");
+    }
+
+    #[test]
+    fn the_runtime_log_sits_beside_the_launcher_log() {
+        let launcher = Path::new(r"C:\logs\tequesta-123.log");
+        assert_eq!(
+            runtime_log_path(launcher),
+            Path::new(r"C:\logs\tequesta-123-runtime.log")
+        );
+    }
 }
 

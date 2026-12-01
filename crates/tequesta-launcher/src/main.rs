@@ -10,6 +10,7 @@ mod updater;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::SystemTime;
 
 use eframe::egui;
 
@@ -64,6 +65,8 @@ struct TequestaApp {
 
     /// The run's log, for a crash report.
     log_path: Option<PathBuf>,
+    /// When the current run started: older crash reports are ignored.
+    run_started: Option<SystemTime>,
     /// A crash dialog waiting to be answered.
     crash: Option<crash::CrashDialog>,
 
@@ -139,6 +142,7 @@ impl TequestaApp {
             upd_rx: None,
             latest_release: None,
             log_path: None,
+            run_started: None,
             crash: None,
             logs: Vec::new(),
         };
@@ -262,8 +266,9 @@ impl TequestaApp {
             let mut ended = false;
             for ev in game_events {
                 match ev {
-                    GameEvent::Started { log_path } => {
+                    GameEvent::Started { log_path, started } => {
                         self.log_path = Some(log_path.clone());
+                        self.run_started = Some(started);
                         self.push_log(format!("Runtime started. Log: {}", log_path.display()));
                     }
                     GameEvent::PreloadProgress { phase, cur, total } => {
@@ -309,6 +314,8 @@ impl TequestaApp {
                                     let dialog = crash::CrashDialog::find(
                                         self.log_path.as_deref(),
                                         code,
+                                        self.run_started,
+                                        Some(&self.settings_path),
                                     );
                                     self.push_log(format!(
                                         "Crash report: {}",
@@ -1083,8 +1090,9 @@ impl TequestaApp {
                 ui.label(
                     egui::RichText::new(
                         "Send a report? It holds the failure, the backtrace, the GPU and settings \
-                         lines, and the end of the log. Nothing is sent unless you send it: the \
-                         issue opens in your browser for you to submit.",
+                         lines, the end of the session log, and the title's crash log when there is \
+                         one. Nothing is sent unless you send it: the issue opens in your browser \
+                         for you to submit, or Copy issue puts a Markdown summary on the clipboard.",
                     )
                     .color(MUTED)
                     .size(12.0),
@@ -1133,6 +1141,10 @@ impl TequestaApp {
                     {
                         crash.open_issue(&slug);
                     }
+                    if ui.button("Copy issue").clicked() {
+                        ctx.copy_text(crash.summary_markdown());
+                        crash.status = "Issue summary copied to the clipboard.".to_owned();
+                    }
                     if ui.button("Save report...").clicked() {
                         let suggested = crash
                             .log_path
@@ -1147,9 +1159,9 @@ impl TequestaApp {
                             crash.save(&path);
                         }
                     }
-                    if ui.button("Copy report").clicked() {
-                        ctx.copy_text(crash.report.clone());
-                        crash.status = "Report copied to the clipboard.".to_owned();
+                    if ui.button("Copy raw report").clicked() {
+                        ctx.copy_text(crash.redacted_report());
+                        crash.status = "Report copied to the clipboard (paths redacted).".to_owned();
                     }
                     if ui.button("Dismiss").clicked() {
                         close = true;
