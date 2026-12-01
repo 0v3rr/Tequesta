@@ -901,6 +901,8 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _barrier =
+        victory_core::capture::StageTimer::new(victory_core::capture::Stage::Barrier);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -2369,6 +2371,8 @@ fn group_waits_set() -> u8 {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _barrier =
+        victory_core::capture::StageTimer::new(victory_core::capture::Stage::Barrier);
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as
     // before, and nothing of them is looked at.

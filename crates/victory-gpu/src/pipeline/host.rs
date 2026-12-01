@@ -400,6 +400,19 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// The key the capture book files a refused pipeline under: its shaders'
+/// hashes and the shape that was refused.
+fn shader_key(shaders: &[Arc<Shader>], shape: &str) -> String {
+    let mut key = shaders
+        .iter()
+        .map(|s| s.hash.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    key.push(':');
+    key.push_str(shape);
+    key
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -620,6 +633,8 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    let key = shader_key(shaders, "compute");
+                    victory_core::capture::error("pipeline", &key, || format!("{e}"));
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
@@ -673,6 +688,8 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    let key = shader_key(shaders, "mesh");
+                    victory_core::capture::error("pipeline", &key, || format!("{e}"));
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
@@ -770,6 +787,10 @@ impl HostPipeline {
         let mut made = make(&desc, &name(rect_gs.as_ref()));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
+            let key = shader_key(shaders, "rect");
+            if let Err(e) = &made {
+                victory_core::capture::error("pipeline", &key, || format!("{e}"));
+            }
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
@@ -779,6 +800,8 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                let key = shader_key(shaders, "graphics");
+                victory_core::capture::error("pipeline", &key, || format!("{e}"));
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;

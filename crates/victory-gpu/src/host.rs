@@ -4616,6 +4616,7 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    let _copy = victory_core::capture::StageTimer::new(victory_core::capture::Stage::Copy);
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -6292,6 +6293,7 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let _submit = victory_core::capture::StageTimer::new(victory_core::capture::Stage::Submit);
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6959,7 +6961,11 @@ impl Host {
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
-                    tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    let key = format!("{}:{}", m.ID.0, m.Severity.0);
+                    let first = victory_core::capture::error("d3d12", &key, || text.to_owned());
+                    if first {
+                        tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    }
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -8673,6 +8679,7 @@ impl HostList {
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
+        victory_core::capture::stage(victory_core::capture::Stage::Copy, us);
         #[cfg(feature = "diagnostics")]
         {
             add(C::Copies, copies);
@@ -9336,6 +9343,10 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        victory_core::capture::stage(
+            victory_core::capture::Stage::Copy,
+            std::time::Duration::from_micros(us),
+        );
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -9506,6 +9517,7 @@ impl Batch {
             });
         }
         let took = started.elapsed();
+        victory_core::capture::stage(victory_core::capture::Stage::Copy, took);
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
         SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -10287,6 +10299,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        victory_core::capture::frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -10850,6 +10863,7 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        let _present = victory_core::capture::StageTimer::new(victory_core::capture::Stage::Present);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

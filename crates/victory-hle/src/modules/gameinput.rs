@@ -747,6 +747,9 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
 }
 
 extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
+    victory_core::capture::error("hle", "gameinput::QueryInterface", || {
+        "input QueryInterface not implemented".to_owned()
+    });
     tracing::warn!("input QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
 }
@@ -1005,10 +1008,16 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
 extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
+    victory_core::capture::error("hle", "gameinput::create_dispatcher", || {
+        "input dispatcher not implemented".to_owned()
+    });
     tracing::warn!("input dispatcher not implemented");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
+    victory_core::capture::error("hle", "gameinput::create_aggregate", || {
+        "aggregate input device not implemented".to_owned()
+    });
     tracing::warn!("aggregate input device not implemented");
     fail(out, E_NOTIMPL)
 }
@@ -1113,6 +1122,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
+    victory_core::capture::error("hle", "gameinput::device_method", || {
+        format!("input device method {SLOT:#x} not implemented")
+    });
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
         "input device method not implemented"

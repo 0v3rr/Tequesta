@@ -178,6 +178,9 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     match m.exports.iter().find(|e| e.name == name) {
         Some(e) => e.address as *mut c_void,
         None => {
+            victory_core::capture::error("hle", &format!("{}!{name}", m.name), || {
+                "GetProcAddress: not implemented".to_owned()
+            });
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
             std::ptr::null_mut()
         }

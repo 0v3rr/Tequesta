@@ -148,6 +148,8 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let _translate =
+                    victory_core::capture::StageTimer::new(victory_core::capture::Stage::Translate);
                 let done = translate(&self.container);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -179,6 +181,15 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                if let Err(e) = &done {
+                    victory_core::capture::shader_failure(
+                        &self.hash,
+                        self.stage,
+                        &self.container,
+                        dxil_part(&self.container),
+                        e,
+                    );
+                }
                 done.ok()
             })
             .as_ref()
@@ -194,6 +205,14 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+}
+
+/// The DXIL part of a console container, for `VICTORY_CAPTURE_DIR`'s dump.
+#[cfg(windows)]
+fn dxil_part(container: &[u8]) -> Option<&[u8]> {
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(container).ok()?;
+    c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).map(|p| p.data)
 }
 
 #[cfg(windows)]

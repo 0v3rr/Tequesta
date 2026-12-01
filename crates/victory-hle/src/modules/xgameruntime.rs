@@ -255,6 +255,7 @@ pub extern "system" fn QueryApiImpl(
     let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
     if !queried.contains(&(provider, iid)) {
         queried.push((provider, iid));
+        victory_core::capture::error("hle", &format!("xgameruntime:{provider}"), || format!("{provider} {iid}"));
         tracing::warn!(%provider, %iid, "runtime API area not implemented");
     }
     NOT_SUPPORTED

@@ -39,6 +39,8 @@ pub enum UnimplementedPolicy {
 pub struct ImportSite {
     pub dll: String,
     pub symbol: String,
+    /// `dll!symbol`, the key the capture book counts calls under.
+    pub name: String,
     pub policy: UnimplementedPolicy,
     pub calls: AtomicU64,
 }
@@ -53,6 +55,7 @@ pub fn unimplemented_call_count() -> u64 {
 extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
     UNIMPLEMENTED_CALLS.fetch_add(1, Ordering::Relaxed);
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
+    victory_core::capture::error("hle", &site.name, || "unimplemented import called".to_owned());
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
             if previous == 0 {
@@ -164,6 +167,7 @@ mod tests {
         let site = Box::leak(Box::new(ImportSite {
             dll: "probe.dll".into(),
             symbol: "Missing".into(),
+            name: "probe.dll!Missing".into(),
             policy: UnimplementedPolicy::Trap,
             calls: AtomicU64::new(0),
         }));

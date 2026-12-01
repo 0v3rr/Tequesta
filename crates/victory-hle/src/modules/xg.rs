@@ -582,6 +582,9 @@ extern "system" fn element_offset(
 /// Slots the title does not call: size, alignment, offsets, coordinates,
 /// view descriptor, tiled-resource query.
 extern "system" fn unused(this: This) -> HRESULT {
+    victory_core::capture::error("hle", "xg::texture_computer::unused", || {
+        "unimplemented texture computer method".to_owned()
+    });
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
     E_NOTIMPL
 }

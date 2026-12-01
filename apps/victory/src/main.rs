@@ -420,6 +420,7 @@ fn main() -> Result<()> {
     // A panic or an error leaves a report beside the run's log, for the launcher to offer.
     victory_core::crash::install();
     let result = entry();
+    victory_core::capture::finish();
     if let Err(error) = &result
         && let Some(path) = victory_core::crash::report_error(error)
     {

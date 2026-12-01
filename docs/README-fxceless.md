@@ -315,6 +315,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
+| `VICTORY_CAPTURE_DIR=<dir>` | a capture session's findings: failing shaders (`shaders/*.bin` + `.dxil`), a deduplicated `errors.csv`, and `timings.jsonl` every 30 s (outside the repo) |
+| `VICTORY_SHADER_SAVE=<dir>` | every shader on first use: `<hash>.<stage>.cdxil` and `.dxil` |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
 | `VICTORY_D3D12_DEBUG=1` | host debug layer |
 | `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
