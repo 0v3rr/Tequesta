@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.9-beta.3
+
+This beta exposes an opt-in A/B test for the reported startup compute pipeline. It remains off by default; the reports are not yet confirmed fixed.
+
+### Added
+
+- **Startup compute prewarm A/B option** in the launcher’s Graphics settings. Enable it only for comparison testing; it prioritizes creation of the reported compute PSO without making compilation synchronous or changing the per-frame compute budget.
+
+### Testing
+
+- Compare the launcher option OFF and ON on the same startup scene. See `docs/release-0.1.9-beta.3.md` for the test procedure and report collection.
+- The separate `0xc0000005` report with `0x8007000E` allocation failures remains under investigation and is not addressed by this option.
+
 ## 0.1.8-beta.1
 
 The first beta of the 0.1.8 line. Sensitive runtime changes still ship as a
