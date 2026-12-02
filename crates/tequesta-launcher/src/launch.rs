@@ -738,6 +738,34 @@ mod tests {
     }
 
     #[test]
+    fn startup_compute_prewarm_setting_reaches_runtime_environment_only_when_enabled() {
+        let settings_path = Path::new("victory-settings.txt");
+        let bindings_path = Path::new("bindings.ini");
+        let launcher_path = Path::new("Tequesta.exe");
+        let var = "VICTORY_PIPELINE_PREWARM_STARTUP_COMPUTE";
+        let settings = VictorySettings::default();
+        let (_, env) = build_launch_env(
+            &settings,
+            &DepsStatus::default(),
+            settings_path,
+            bindings_path,
+            launcher_path,
+        );
+        assert!(!env.contains_key(var));
+
+        let mut settings = settings;
+        settings.set(var, "1");
+        let (_, env) = build_launch_env(
+            &settings,
+            &DepsStatus::default(),
+            settings_path,
+            bindings_path,
+            launcher_path,
+        );
+        assert_eq!(env.get(var).map(String::as_str), Some("1"));
+    }
+
+    #[test]
     fn the_runtime_log_sits_beside_the_launcher_log() {
         let launcher = Path::new(r"C:\logs\tequesta-123.log");
         assert_eq!(

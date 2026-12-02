@@ -368,6 +368,13 @@ pub const SETTINGS_DEFS: &[SettingDef] = &[
     },
     SettingDef {
         tab: SettingTab::Graphics,
+        var: "VICTORY_PIPELINE_PREWARM_STARTUP_COMPUTE",
+        label: "Startup Compute Prewarm (A/B)",
+        values: UNSET_ON,
+        note: "Experimental: prioritize the reported startup compute pipeline; compare ON vs OFF.",
+    },
+    SettingDef {
+        tab: SettingTab::Graphics,
         var: "VICTORY_PIPELINE_WORKERS",
         label: "Pipeline Workers",
         values: &[
@@ -896,6 +903,16 @@ mod tests {
         s.set(PRESET_VAR, "medium");
         assert_eq!(s.get(PRESET_VAR), "medium");
         assert_eq!(s.get("VICTORY_MENU_DLSS"), "quality");
+    }
+
+    #[test]
+    fn startup_compute_prewarm_is_opt_in_and_persisted_as_a_setting() {
+        let mut settings = VictorySettings::default();
+        let var = "VICTORY_PIPELINE_PREWARM_STARTUP_COMPUTE";
+        assert_eq!(settings.get(var), "");
+
+        settings.set(var, "1");
+        assert_eq!(settings.get(var), "1");
     }
 
     #[test]
