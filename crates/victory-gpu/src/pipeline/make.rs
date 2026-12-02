@@ -635,35 +635,118 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
-        start(p, REQUESTED);
         if p.graphics.is_none() && compute_waits() {
-            // Made here, or waited for while a worker makes it.
-            p.make();
+            // Start the non-interruptible driver build on a worker. Waiting on
+            // its completion is bounded; calling `p.make()` here could itself
+            // block this title thread for the driver's full compile time.
+            start(p, REQUESTED);
+            if p.made.get().is_none() {
+                wait_compute(p, frame);
+            }
         } else {
-            wait(p, crate::frame::current());
+            start(p, REQUESTED);
+            wait(p, frame);
         }
     }
     p.made.get()?.as_ref()
 }
 
 /// Whether a dispatch waits for its compute pipeline until it is made,
-/// whatever the frame's budget ([`wait_budget`]); a draw still waits within
-/// the budget and is dropped while its pipeline is not there.
-///
-/// A dropped draw is drawn again in the next frame. A dropped dispatch may
-/// not be: the title runs some compute passes once, when a scene changes
-/// (a buffer reset or cleared), and what they leave is read for as long as
-/// the scene lasts. In the prison corridor a compute program met for the
-/// first time took 4.4 s to make on a 16 GB machine; its one dispatch was
-/// dropped after the half second of budget, and the windows of the room
-/// before stayed blended over the whole picture for minutes (run 195).
-/// A wait of seconds once (the pipeline library has it on the next run)
-/// against a picture wrong until the scene ends.
-/// On by default; `VICTORY_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
-/// before.
+/// subject to [`compute_budget`]. On by default; `=0` uses the ordinary
+/// per-frame wait path, where an unready dispatch may be omitted.
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
+}
+
+fn compute_budget_from(value: Option<&str>) -> Duration {
+    Duration::from_millis(
+        value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3_000),
+    )
+}
+
+/// Maximum total time the title threads wait for compute PSOs in one frame.
+/// Zero preserves the historical unlimited synchronous wait behavior.
+fn compute_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = compute_budget_from(
+            std::env::var("VICTORY_PIPELINE_COMPUTE_BUDGET_MS")
+                .ok()
+                .as_deref(),
+        );
+        tracing::info!(
+            millis = budget.as_millis() as u64,
+            "compute pipeline wait budget per frame"
+        );
+        budget
+    })
+}
+
+#[derive(Default)]
+struct ComputeWaitSpent {
+    frame: Option<u64>,
+    spent: Duration,
+}
+
+impl ComputeWaitSpent {
+    /// Reserves the remaining frame budget before sleeping, so concurrent
+    /// recording threads share one cap rather than each spending it in full.
+    fn reserve(&mut self, frame: u64, budget: Duration) -> Duration {
+        match self.frame {
+            None => {
+                self.frame = Some(frame);
+                self.spent = Duration::ZERO;
+            }
+            Some(current) if frame > current => {
+                self.frame = Some(frame);
+                self.spent = Duration::ZERO;
+            }
+            Some(current) if frame < current => return Duration::ZERO,
+            Some(_) => {}
+        }
+        let left = budget.saturating_sub(self.spent);
+        self.spent = self.spent.saturating_add(left);
+        left
+    }
+
+    fn release_unused(&mut self, frame: u64, reserved: Duration, elapsed: Duration) {
+        if self.frame == Some(frame) {
+            self.spent = self
+                .spent
+                .saturating_sub(reserved.saturating_sub(elapsed.min(reserved)));
+        }
+    }
+}
+
+static COMPUTE_WAIT_SPENT: Mutex<ComputeWaitSpent> = Mutex::new(ComputeWaitSpent {
+    frame: None,
+    spent: Duration::ZERO,
+});
+
+/// Waits for a compute PSO only within the cumulative frame budget. The worker
+/// keeps compiling after the title thread gives up and finishes this frame.
+fn wait_compute(p: &Pending, frame: u64) {
+    let budget = compute_budget();
+    if budget.is_zero() {
+        // Explicit opt-out preserves the historical unlimited wait.
+        p.make();
+        return;
+    }
+    let reserved = COMPUTE_WAIT_SPENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve(frame, budget);
+    if reserved.is_zero() {
+        return;
+    }
+    let began = Instant::now();
+    p.completion.wait(began, reserved, || p.made.get().is_some());
+    let elapsed = began.elapsed().min(reserved);
+    COMPUTE_WAIT_SPENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release_unused(frame, reserved, elapsed);
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -676,16 +759,29 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it),
-/// or if it is a confirmed opening-scene / bake producer.
-pub(crate) fn early(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
-        return;
+fn early_priority(p: &Pending, wanted: bool) -> Option<u8> {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        None
+    } else if p.graphics.is_none() {
+        Some(if p.scene_input { REQUESTED } else { EARLY })
+    } else if p.scene_input || wanted {
+        Some(if p.scene_input { REQUESTED } else { EARLY })
+    } else {
+        None
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+}
+
+/// At pipeline creation, pre-launch compute PSOs on the workers so the first
+/// dispatch is less likely to encounter a cold driver compile. Keep ordinary
+/// compute at EARLY priority so the known-slow limit still applies; confirmed
+/// scene-input producers retain requested priority. Previously used graphics
+/// pipelines keep their existing early-start behavior.
+pub(crate) fn early(p: &Arc<Pending>) {
+    let wanted = p.graphics.is_some() && super::library::wanted_early(&p.key);
+    let priority = early_priority(p, wanted);
+    if let Some(priority) = priority {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, if p.scene_input { REQUESTED } else { EARLY });
+        start(p, priority);
     }
 }
 
@@ -1082,6 +1178,88 @@ mod tests {
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
     }
 
+    #[test]
+    fn compute_budget_defaults_to_three_seconds_and_zero_is_unlimited() {
+        assert_eq!(compute_budget_from(None), Duration::from_secs(3));
+        assert_eq!(compute_budget_from(Some(" 0 ")), Duration::ZERO);
+        assert_eq!(compute_budget_from(Some("invalid")), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn compute_wait_budget_is_cumulative_per_frame_and_rolls_forward() {
+        let mut spent = ComputeWaitSpent::default();
+        let budget = Duration::from_secs(3);
+        let first = spent.reserve(10, budget);
+        assert_eq!(first, budget);
+        spent.release_unused(10, first, Duration::from_secs(2));
+        let second = spent.reserve(10, budget);
+        assert_eq!(second, Duration::from_secs(1));
+        spent.release_unused(10, second, second);
+        assert_eq!(spent.reserve(10, budget), Duration::ZERO);
+
+        // A new frame gets a fresh budget, and a late old-frame waiter cannot
+        // roll the counter back or release the new frame's reservation.
+        let next = spent.reserve(11, budget);
+        assert_eq!(next, budget);
+        spent.release_unused(10, first, Duration::ZERO);
+        assert_eq!(spent.frame, Some(11));
+        assert_eq!(spent.spent, budget);
+    }
+
+    #[test]
+    fn exhausted_compute_budget_leaves_the_pipeline_queued_on_workers() {
+        let mut spent = ComputeWaitSpent::default();
+        let budget = Duration::from_millis(3_000);
+        assert_eq!(spent.reserve(1, budget), budget);
+        assert_eq!(spent.reserve(1, budget), Duration::ZERO);
+
+        let p = Arc::new(Pending::new(vec![test_shader("compute-prewarm")], None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert_eq!(queue.push(&p, REQUESTED), None);
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &p));
+    }
+
+    #[test]
+    fn an_inline_completed_compute_needs_no_worker_wait() {
+        let p = Pending::new(vec![test_shader("compute-inline")], None);
+        p.make_with(|| None);
+        assert!(p.made.get().is_some());
+        // `ready` only calls wait_compute for a still-pending PSO, so a failed
+        // worker start (which makes inline in `start`) cannot return None forever.
+    }
+
+    #[test]
+    fn compute_pipelines_are_selected_for_early_queueing() {
+        let compute = Arc::new(Pending::new(vec![test_shader("compute-prewarm")], None));
+        assert_eq!(early_priority(&compute, false), Some(EARLY));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&compute, EARLY, true), Some(true));
+        assert!(queue.pop(false, 0).is_none(), "known-slow prewarm honors the slow limit");
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &compute));
+    }
+
+    #[test]
+    fn racing_prelaunch_and_request_only_build_the_pipeline_once() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let builds = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let p = p.clone();
+                let builds = &builds;
+                scope.spawn(move || {
+                    p.make_with(|| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(5));
+                        None
+                    });
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
     /// A run that died inside the driver's compiler leaves the marker of the
     /// pipeline it was making. The next start leaves that shader out without
     /// asking the compiler again; a marker of another driver or translator is
@@ -1226,13 +1404,6 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
