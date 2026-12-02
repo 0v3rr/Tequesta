@@ -428,6 +428,32 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
 /// The compute program that builds the heads' blend-shape map ([`scene_input`]).
 const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
 
+/// The startup compute PSO dropped on the beta.2 black-screen report
+/// (RTX 3050, frame 232; `run.log`, 2026-12-02). Opt-in A/B prewarm only.
+const AB_STARTUP_COMPUTE: &str = "052a2316a03b9ba1";
+
+fn ab_startup_compute(shaders: &[Arc<Shader>], enabled: bool) -> bool {
+    enabled
+        && shaders
+            .iter()
+            .any(|s| s.stage == "compute" && s.hash == AB_STARTUP_COMPUTE)
+}
+
+fn ab_startup_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on =
+            std::env::var_os("VICTORY_PIPELINE_PREWARM_STARTUP_COMPUTE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                hash = AB_STARTUP_COMPUTE,
+                "A/B prewarm for the beta.2 startup compute PSO enabled"
+            );
+        }
+        on
+    })
+}
+
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
@@ -450,7 +476,14 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        let ab_prewarm = ab_startup_compute(&shaders, ab_startup_compute_enabled());
+        let scene_input = scene_input(&shaders) || ab_prewarm;
+        if ab_prewarm {
+            tracing::info!(
+                hash = AB_STARTUP_COMPUTE,
+                "A/B startup compute PSO queued at requested priority"
+            );
+        }
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
@@ -1176,6 +1209,26 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    #[test]
+    fn startup_compute_ab_prewarm_only_selects_the_reported_compute_shader() {
+        let target = vec![test_shader(AB_STARTUP_COMPUTE)];
+        let unrelated = vec![test_shader("0123456789abcdef")];
+        let wrong_stage = vec![Arc::new(Shader {
+            stage: "pixel",
+            hash: AB_STARTUP_COMPUTE.to_owned(),
+            container: Vec::new(),
+            #[cfg(windows)]
+            ambient: None,
+            #[cfg(windows)]
+            translated: OnceLock::new(),
+        })];
+
+        assert!(!ab_startup_compute(&target, false));
+        assert!(ab_startup_compute(&target, true));
+        assert!(!ab_startup_compute(&unrelated, true));
+        assert!(!ab_startup_compute(&wrong_stage, true));
     }
 
     #[test]
